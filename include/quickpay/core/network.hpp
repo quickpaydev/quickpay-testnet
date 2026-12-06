@@ -24,6 +24,7 @@ struct NetworkParams {
     NetworkType type = NetworkType::Mainnet;
     std::string name;
     std::string version_tag;
+    uint8_t address_prefix_byte = 0x3a;
     std::string default_diff;
     uint16_t default_p2p_port = 18400;
     uint16_t default_rpc_port = 18401;
@@ -40,6 +41,7 @@ struct NetworkParams {
 NetworkParams get_network_params(NetworkType type);
 NetworkParams parse_network_name(const std::string& name);
 bool is_valid_network_version_tag(const std::string& tag);
+uint8_t address_prefix_byte_for_version(const std::string& tag);
 
 struct ProtocolUpgrade {
     uint32_t version = 1;

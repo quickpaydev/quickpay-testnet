@@ -38,11 +38,13 @@ struct P2PTxQKH {
     static P2PTxQKH from_qr_payload(const std::string& qr_payload);
 
     void sign(const std::vector<uint8_t>& private_key,
-              const ISignatureScheme& scheme = default_signature_scheme());
+              const ISignatureScheme& scheme = default_signature_scheme(),
+              int64_t sender_leaf_idx = -1);
 
     void counter_sign_recipient(const std::vector<uint8_t>& recipient_privkey,
                                 const std::string& recipient_pubkey_hex,
-                                const ISignatureScheme& scheme = default_signature_scheme());
+                                const ISignatureScheme& scheme = default_signature_scheme(),
+                                int64_t recipient_leaf_idx = -1);
 
     bool verify_signature(const ISignatureScheme& scheme = default_signature_scheme()) const;
 

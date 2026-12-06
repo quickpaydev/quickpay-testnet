@@ -9,11 +9,11 @@ namespace quickpay {
 NetworkParams get_network_params(NetworkType type) {
     switch (type) {
         case NetworkType::Mainnet:
-            return {NetworkType::Mainnet, "mainnet", "00", "000", 18400, 18401, "100.00000000", 1111111, 45, 3600, 3, 11, 100, 100};
+            return {NetworkType::Mainnet, "mainnet", "00", 0x3a, "000", 18400, 18401, "100.00000000", 1111111, 45, 3600, 3, 11, 100, 100};
         case NetworkType::Testnet:
-            return {NetworkType::Testnet, "testnet", "01", "00", 28400, 28401, "100.00000000", 1111111, 10, 300, 2, 10, 20, 100};
+            return {NetworkType::Testnet, "testnet", "01", 0x78, "00", 28400, 28401, "100.00000000", 1111111, 10, 300, 2, 10, 20, 100};
         case NetworkType::Regtest:
-            return {NetworkType::Regtest, "regtest", "02", "0", 38400, 38401, "100.00000000", 1111111, 10, 60, 1, 3, 5, 100};
+            return {NetworkType::Regtest, "regtest", "02", 0x78, "0", 38400, 38401, "100.00000000", 1111111, 10, 60, 1, 3, 5, 100};
     }
     throw std::invalid_argument("Unknown NetworkType");
 }
@@ -30,6 +30,10 @@ NetworkParams parse_network_name(const std::string& name) {
 
 bool is_valid_network_version_tag(const std::string& tag) {
     return tag == "00" || tag == "01" || tag == "02";
+}
+
+uint8_t address_prefix_byte_for_version(const std::string& tag) {
+    return tag == "00" ? 0x3a : 0x78;
 }
 
 Decimal compute_block_reward(uint64_t height,
@@ -68,7 +72,8 @@ const std::vector<ProtocolUpgrade>& network_upgrades(const std::string& version_
         {2, 1800, "QPQR1-TLV & Ed25519-QP"},
         {3, 7500, "P2P Mesh Peer Discovery & Sync Hardening"},
         {4, 9500, "QP-PQ-SHA3 Quantum Resistance"},
-        {5, 10000, "QP-PQ-SHA3 & QPQR-R Quantum-Only Enforcement"}
+        {5, 10000, "QP-PQ-SHA3 & QPQR-R Quantum-Only Enforcement"},
+        {6, 11260, "ASERT Clamped Re-Anchoring"}
     };
     static const std::vector<ProtocolUpgrade> kMainnetUpgrades = {
         {1, 0, "QKH-TLV-3S Genesis"},

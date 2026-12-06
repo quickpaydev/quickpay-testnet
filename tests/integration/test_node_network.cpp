@@ -505,6 +505,59 @@ static void test_seed_shutdown_peer_continuity() {
     node_c.stop();
 }
 
+static void test_mempool_sync_on_handshake() {
+    std::vector<uint8_t> sk_alice(32, 0x31);
+    std::vector<uint8_t> sk_bob(32, 0x32);
+    std::vector<uint8_t> pk_alice = derive_ed25519_public_key(sk_alice);
+    std::vector<uint8_t> pk_bob = derive_ed25519_public_key(sk_bob);
+    std::string alice = derive_qkh_address(pk_alice);
+    std::string bob = derive_qkh_address(pk_bob);
+
+    NodeConfig cfg_a;
+    cfg_a.network = NetworkType::Regtest;
+    cfg_a.p2p_port = 0;
+
+    NodeConfig cfg_b;
+    cfg_b.network = NetworkType::Regtest;
+    cfg_b.p2p_port = 0;
+
+    QuickPayNode node_a(cfg_a);
+    QuickPayNode node_b(cfg_b);
+    node_a.start();
+    node_b.start();
+
+    node_a.create_genesis(alice, Decimal::parse("100.00000000"), 1764835200ULL);
+    for (int i = 1; i <= 5; ++i) {
+        node_a.mine_one_block(alice);
+    }
+    assert(node_a.get_status().height == 6);
+
+    P2PTxQKH tx;
+    tx.from = alice;
+    tx.to = bob;
+    tx.amount = Decimal::parse("12.00000000");
+    tx.fee = Decimal::parse("0.50000000");
+    tx.nonce = 0;
+    tx.script = "51";
+    tx.pubkey = bytes_to_hex(pk_alice);
+    tx.sign(sk_alice);
+    assert(node_a.submit_tx(tx).accepted);
+    assert(node_a.mempool_tx_ids().size() == 1);
+
+    assert(node_b.connect_peer("127.0.0.1", node_a.p2p_port()));
+    assert(wait_until([&]() { return node_b.get_status().height == 6; }, 5000));
+    assert(wait_until([&]() { return node_b.mempool_tx_ids().size() == 1; }, 5000));
+    assert(node_b.mempool_tx_ids()[0] == tx.tx_id());
+
+    node_b.mine_one_block(bob);
+    assert(wait_until([&]() { return node_a.get_status().height == 7; }, 3000));
+    assert(node_a.mempool_tx_ids().empty());
+    assert(node_a.balance_of(bob).to_string() == "12.00000000");
+
+    node_a.stop();
+    node_b.stop();
+}
+
 int main() {
     test_multi_node_sync_mempool_and_rpc();
     test_fork_resolution_and_chain_reorg();
@@ -512,6 +565,7 @@ int main() {
     test_risk_tiers_auth_storage_ping_and_pool();
     test_pipelined_ibd_over_64_blocks();
     test_seed_shutdown_peer_continuity();
+    test_mempool_sync_on_handshake();
     std::cout << "ALL MULTI-NODE, RPC, REORG & SECURITY TESTS PASSED\n";
     return 0;
 }

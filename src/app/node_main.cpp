@@ -211,7 +211,7 @@ int main(int argc, char* argv[]) {
             } else if (cmd == "mine") {
                 int count = 1;
                 std::string m_qkh = cfg.miner.empty()
-                    ? derive_qkh_address(std::vector<uint8_t>(33, 0x02))
+                    ? derive_qkh_address(std::vector<uint8_t>(33, 0x02), net.address_prefix_byte)
                     : cfg.miner;
                 iss >> count;
                 iss >> m_qkh;

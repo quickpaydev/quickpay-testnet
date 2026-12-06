@@ -164,7 +164,7 @@ Block Block::mine(const std::string& version,
         throw std::invalid_argument("Method must be '0' or '1'");
     }
 
-    if (!is_valid_qkh_address(miner)) {
+    if (!is_valid_qkh_address_for_network(miner, version)) {
         throw std::invalid_argument("Invalid miner QKH address");
     }
     if (!is_valid_hex64_lower(prev_block_hash)) {
@@ -179,7 +179,8 @@ Block Block::mine(const std::string& version,
 
     Decimal total_fees;
     for (const auto& tx : p2p_txs) {
-        if (!is_valid_qkh_address(tx.from) || !is_valid_qkh_address(tx.to)) {
+        if (!is_valid_qkh_address_for_network(tx.from, version) ||
+            !is_valid_qkh_address_for_network(tx.to, version)) {
             throw std::invalid_argument("Invalid QKH address in P2P transaction");
         }
         if (!tx.amount.is_positive() || tx.fee.is_negative()) {

@@ -59,7 +59,9 @@ Decimal Mempool::pending_spend_for_sender(const std::string& sender) const {
 }
 
 MempoolResult Mempool::add_tx(const P2PTxQKH& tx, const QuickPayChain& chain) {
-    if (!is_valid_qkh_address(tx.from) || !is_valid_qkh_address(tx.to)) {
+    const std::string& ver = chain.network_params().version_tag;
+    if (!is_valid_qkh_address_for_network(tx.from, ver) ||
+        !is_valid_qkh_address_for_network(tx.to, ver)) {
         return {false, "", "Invalid QKH address"};
     }
     if (!tx.amount.is_positive()) {
@@ -77,7 +79,7 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx, const QuickPayChain& chain) {
         return {false, "", "Invalid transaction signature"};
     }
     try {
-        if (derive_qkh_address(hex_to_bytes(tx.pubkey)) != tx.from) {
+        if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, ver)) {
             return {false, "", "Transaction pubkey does not match 'from' QKH address"};
         }
     } catch (...) {

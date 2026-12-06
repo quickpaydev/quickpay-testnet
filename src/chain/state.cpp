@@ -150,6 +150,38 @@ uint32_t QuickPayChain::active_protocol_version() const {
     return active_protocol_upgrade().version;
 }
 
+int64_t QuickPayChain::compute_asert_diff_sec(const Block& block) const {
+    if (block.header.index <= 1) {
+        return 0;
+    }
+    size_t min_nib = std::clamp<size_t>(net_params_.min_diff_nibbles, 1, 11);
+    size_t max_nib = std::clamp<size_t>(net_params_.max_diff_nibbles, min_nib, 11);
+    int64_t half_life = static_cast<int64_t>(std::max<uint64_t>(1, net_params_.asert_half_life_sec));
+    int64_t min_diff_sec = -static_cast<int64_t>((max_nib - min_nib) * 4ULL) * half_life;
+
+    if (network_version_ == "01") {
+        bool active_at_next = is_protocol_active(network_version_, block.header.index + 1, 6);
+        if (!active_at_next) {
+            return 0;
+        }
+        if (!is_protocol_active(network_version_, block.header.index, 6)) {
+            const Block* anchor1 = (blocks_.size() > 1) ? &blocks_[1] : nullptr;
+            if (!anchor1) return 0;
+            int64_t time_delta = static_cast<int64_t>(block.header.timestamp) - static_cast<int64_t>(anchor1->header.timestamp);
+            int64_t ideal_time = static_cast<int64_t>(block.header.index - 1) * static_cast<int64_t>(net_params_.target_block_time_sec);
+            return std::clamp(time_delta - ideal_time, min_diff_sec, int64_t{0});
+        }
+    }
+
+    auto pit = block_index_.find(block.header.prev_block_hash);
+    if (pit == block_index_.end()) {
+        return 0;
+    }
+    int64_t step = (static_cast<int64_t>(block.header.timestamp) - static_cast<int64_t>(pit->second.block.header.timestamp)) -
+                   static_cast<int64_t>(net_params_.target_block_time_sec);
+    return std::clamp(pit->second.asert_diff_sec + step, min_diff_sec, int64_t{0});
+}
+
 std::string QuickPayChain::expected_difficulty_prefix(const std::string& parent_hash) const {
     if (blocks_.empty()) {
         return net_params_.default_diff;
@@ -167,16 +199,20 @@ std::string QuickPayChain::expected_difficulty_prefix(const std::string& parent_
     if (parent.header.index == 0 || blocks_.size() < 2) {
         return net_params_.default_diff;
     }
-    const Block& anchor = blocks_[1];
-
     size_t min_nib = std::clamp<size_t>(net_params_.min_diff_nibbles, 1, 11);
     size_t max_nib = std::clamp<size_t>(net_params_.max_diff_nibbles, min_nib, 11);
     uint64_t base_target = 0x0fffffffffffULL >> ((min_nib - 1) * 4);
     uint64_t min_target = 0x0fffffffffffULL >> ((max_nib - 1) * 4);
 
-    int64_t time_delta = static_cast<int64_t>(parent.header.timestamp) - static_cast<int64_t>(anchor.header.timestamp);
-    int64_t ideal_time = static_cast<int64_t>(parent.header.index - 1) * static_cast<int64_t>(net_params_.target_block_time_sec);
-    int64_t diff_sec = time_delta - ideal_time;
+    int64_t diff_sec = 0;
+    if (network_version_ == "01" && !is_protocol_active(network_version_, parent.header.index + 1, 6)) {
+        const Block& anchor = blocks_[1];
+        int64_t time_delta = static_cast<int64_t>(parent.header.timestamp) - static_cast<int64_t>(anchor.header.timestamp);
+        int64_t ideal_time = static_cast<int64_t>(parent.header.index - 1) * static_cast<int64_t>(net_params_.target_block_time_sec);
+        diff_sec = time_delta - ideal_time;
+    } else {
+        diff_sec = it->second.asert_diff_sec;
+    }
     int64_t half_life = static_cast<int64_t>(std::max<uint64_t>(1, net_params_.asert_half_life_sec));
 
     int64_t shifts = diff_sec / half_life;
@@ -297,7 +333,7 @@ ValidationResult QuickPayChain::validate_context_free(
         return ValidationResult::fail(1, "Block weight exceeds max_block_weight");
     }
 
-    if (!is_valid_qkh_address(block.header.miner)) {
+    if (!is_valid_qkh_address_for_network(block.header.miner, network_version_)) {
         return ValidationResult::fail(3, "Invalid miner QKH address (Tag 11)");
     }
     if (block.header.coinbase_amount.is_negative()) {
@@ -308,7 +344,8 @@ ValidationResult QuickPayChain::validate_context_free(
         return ValidationResult::fail(3, "Coinbase amount exceeds scheduled block reward (Tag 12)");
     }
     for (const auto& tx : block.p2p_txs) {
-        if (!is_valid_qkh_address(tx.from) || !is_valid_qkh_address(tx.to)) {
+        if (!is_valid_qkh_address_for_network(tx.from, network_version_) ||
+            !is_valid_qkh_address_for_network(tx.to, network_version_)) {
             return ValidationResult::fail(3, "Invalid QKH address in P2P tx");
         }
         if (!tx.amount.is_positive()) {
@@ -364,7 +401,7 @@ ValidationResult QuickPayChain::validate_context_free(
             return ValidationResult::fail(5, "P2P transaction script must be valid hex");
         }
         try {
-            if (derive_qkh_address(hex_to_bytes(tx.pubkey)) != tx.from) {
+            if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, network_version_)) {
                 return ValidationResult::fail(5, "P2P transaction pubkey does not match 'from' QKH address");
             }
         } catch (...) {
@@ -532,7 +569,7 @@ ValidationResult QuickPayChain::load_trusted_wire_block(const std::string& wire_
     }
     uint64_t prev_work = blocks_.empty() ? 0ULL : block_index_.at(blocks_.back().header.block_hash).cumulative_work;
     uint64_t new_work = prev_work + block_work(block);
-    block_index_[block.header.block_hash] = {block, new_work};
+    block_index_[block.header.block_hash] = {block, new_work, compute_asert_diff_sec(block)};
     blocks_.push_back(block);
     for (const auto& tx : block.p2p_txs) {
         tx_height_index_[tx.tx_id()] = block.header.index;
@@ -584,7 +621,7 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
             return ValidationResult::fail(6, err);
         }
         uint64_t work = block_work(block);
-        block_index_[block.header.block_hash] = {block, work};
+        block_index_[block.header.block_hash] = {block, work, 0};
         blocks_.push_back(block);
         balances_ = std::move(trial_bal);
         nonces_ = std::move(trial_nonces);
@@ -654,7 +691,7 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
         if (!apply_block_to_state(block, net_params_.coinbase_maturity, trial_bal, trial_nonces, trial_imm, err)) {
             return ValidationResult::fail(6, err);
         }
-        block_index_[block.header.block_hash] = {block, new_work};
+        block_index_[block.header.block_hash] = {block, new_work, compute_asert_diff_sec(block)};
         blocks_.push_back(block);
         balances_ = std::move(trial_bal);
         nonces_ = std::move(trial_nonces);
@@ -669,7 +706,7 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
     uint64_t tip_work = blocks_.empty() ? 0 : block_index_.at(blocks_.back().header.block_hash).cumulative_work;
 
     if (new_work <= tip_work) {
-        block_index_[block.header.block_hash] = {block, new_work};
+        block_index_[block.header.block_hash] = {block, new_work, compute_asert_diff_sec(block)};
         ValidationResult res = ValidationResult::ok();
         process_orphans(block.header.block_hash, res);
         return res;
@@ -699,7 +736,7 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
         }
     }
 
-    block_index_[block.header.block_hash] = {block, new_work};
+    block_index_[block.header.block_hash] = {block, new_work, compute_asert_diff_sec(block)};
 
     size_t common = 0;
     while (common < blocks_.size() && common < candidate_chain.size() &&

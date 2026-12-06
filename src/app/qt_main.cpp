@@ -484,47 +484,93 @@ static QWidget* create_splash_widget(QProgressBar*& out_bar, QLabel*& out_step_l
 static void apply_theme(bool dark_mode) {
     if (dark_mode) {
         qApp->setStyleSheet(
-            "QMainWindow, QDialog, QWidget { background-color: #1e2430; color: #7dd3fc; }"
-            "QMenuBar { background-color: #252d3b; color: #93c5fd; border-bottom: 1px solid #334155; }"
-            "QMenuBar::item:selected { background-color: #334155; color: #bae6fd; }"
-            "QMenu { background-color: #252d3b; color: #93c5fd; border: 1px solid #334155; }"
-            "QMenu::item:selected { background-color: #0284c7; color: #f0f9ff; }"
-            "QGroupBox { font-weight: bold; color: #93c5fd; border: 1px solid #3b475c; border-radius: 6px; margin-top: 10px; padding-top: 12px; background-color: #252d3b; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 6px; color: #60a5fa; }"
-            "QLabel, QCheckBox { color: #93c5fd; background-color: transparent; }"
-            "QPushButton { background-color: #0284c7; color: #e0f2fe; border: 1px solid #38bdf8; border-radius: 4px; padding: 5px 10px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #0369a1; color: #ffffff; }"
-            "QPushButton:pressed { background-color: #075985; }"
-            "QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QTableWidget { border: 1px solid #3b475c; border-radius: 4px; padding: 4px; background-color: #2b3444; color: #7dd3fc; selection-background-color: #0284c7; selection-color: #ffffff; }"
-            "QHeaderView::section { background-color: #252d3b; color: #93c5fd; border: 1px solid #3b475c; padding: 4px; font-weight: 600; }"
-            "QTabWidget::pane { border: 1px solid #3b475c; background-color: #252d3b; border-radius: 4px; }"
-            "QTabBar::tab { background-color: #2b3444; color: #7dd3fc; border: 1px solid #3b475c; padding: 5px 12px; border-top-left-radius: 4px; border-top-right-radius: 4px; }"
-            "QTabBar::tab:selected { background-color: #0284c7; color: #e0f2fe; font-weight: 600; }"
-            "QStatusBar { background-color: #252d3b; color: #7dd3fc; border-top: 1px solid #334155; }"
-            "QProgressBar { border: 1px solid #3b475c; border-radius: 3px; background-color: #2b3444; }"
-            "QProgressBar::chunk { background-color: #38bdf8; }"
+            "QMainWindow, QDialog { background-color: #0B1120; color: #F1F5F9; font-family: 'Segoe UI', sans-serif; }"
+            "QWidget { color: #E2E8F0; font-family: 'Segoe UI', sans-serif; }"
+            "QMenuBar { background-color: #0F172A; color: #CBD5E1; border-bottom: 1px solid #1E293B; padding: 4px 8px; }"
+            "QMenuBar::item { padding: 5px 10px; border-radius: 6px; }"
+            "QMenuBar::item:selected { background-color: #1E293B; color: #38BDF8; }"
+            "QMenu { background-color: #111827; color: #E2E8F0; border: 1px solid #1E293B; border-radius: 10px; padding: 6px; }"
+            "QMenu::item { padding: 6px 16px; border-radius: 6px; }"
+            "QMenu::item:selected { background-color: #0284C7; color: #FFFFFF; }"
+            "QFrame#TopBarCard, QFrame#GlassCard { background-color: #111827; border: 1px solid #1E293B; border-radius: 16px; }"
+            "QFrame#HeroBalanceCard { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #082F49, stop:0.55 #0369A1, stop:1 #0EA5E9); border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 20px; }"
+            "QLabel#BrandPill { background-color: rgba(14, 165, 233, 0.16); color: #38BDF8; border: 1px solid rgba(56, 189, 248, 0.35); border-radius: 10px; padding: 5px 11px; font-weight: 700; font-size: 12px; }"
+            "QLabel#HeroBigAmount { color: #FFFFFF; font-size: 28px; font-weight: 800; background: transparent; }"
+            "QLabel#HeroSubLabel { color: rgba(240, 249, 255, 0.78); font-size: 11px; font-weight: 600; background: transparent; }"
+            "QLabel#HeroStatVal { color: #FFFFFF; font-size: 13px; font-weight: 700; background: transparent; }"
+            "QLabel#SectionTitle { color: #F8FAFC; font-size: 14px; font-weight: 700; background: transparent; }"
+            "QLabel#QrFrameLabel { background-color: #FFFFFF; color: #0F172A; border-radius: 16px; padding: 12px; border: 1px solid #334155; }"
+            "QGroupBox { font-weight: 700; font-size: 13px; color: #F1F5F9; border: 1px solid #1E293B; border-radius: 16px; margin-top: 12px; padding: 14px 12px 12px 12px; background-color: #111827; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 8px; color: #38BDF8; }"
+            "QLabel, QCheckBox { color: #CBD5E1; background-color: transparent; }"
+            "QPushButton { background-color: #0284C7; color: #FFFFFF; border: none; border-radius: 10px; padding: 7px 14px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #0EA5E9; }"
+            "QPushButton:pressed { background-color: #0369A1; }"
+            "QPushButton:disabled { background-color: #1E293B; color: #64748B; }"
+            "QPushButton#EmeraldBtn { background-color: #10B981; color: #FFFFFF; }"
+            "QPushButton#EmeraldBtn:hover { background-color: #059669; }"
+            "QPushButton#GhostBtn { background-color: #1E293B; color: #E2E8F0; border: 1px solid #334155; }"
+            "QPushButton#GhostBtn:hover { background-color: #334155; color: #FFFFFF; }"
+            "QPushButton#HeroActionBtn { background-color: rgba(255, 255, 255, 0.16); color: #FFFFFF; border: 1px solid rgba(255, 255, 255, 0.25); border-radius: 10px; padding: 6px 12px; }"
+            "QPushButton#HeroActionBtn:hover { background-color: rgba(255, 255, 255, 0.26); }"
+            "QLineEdit, QPlainTextEdit, QComboBox, QSpinBox { border: 1px solid #334155; border-radius: 10px; padding: 6px 10px; background-color: #0F172A; color: #F1F5F9; selection-background-color: #0284C7; selection-color: #FFFFFF; }"
+            "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid #38BDF8; }"
+            "QComboBox::drop-down { border: none; width: 22px; }"
+            "QTableWidget { border: 1px solid #1E293B; border-radius: 12px; background-color: #0F172A; alternate-background-color: #111827; color: #E2E8F0; gridline-color: transparent; selection-background-color: rgba(14, 165, 233, 0.28); selection-color: #FFFFFF; }"
+            "QTableWidget::item { padding: 6px 8px; border-bottom: 1px solid #1E293B; }"
+            "QHeaderView::section { background-color: #1E293B; color: #94A3B8; border: none; padding: 7px 8px; font-weight: 700; font-size: 11px; }"
+            "QTabWidget::pane { border: none; background-color: transparent; margin-top: 6px; }"
+            "QTabBar::tab { background-color: #111827; color: #94A3B8; border: 1px solid #1E293B; padding: 8px 16px; margin-right: 6px; border-radius: 10px; font-weight: 600; }"
+            "QTabBar::tab:hover { color: #F1F5F9; border-color: #334155; }"
+            "QTabBar::tab:selected { background-color: #0284C7; color: #FFFFFF; border-color: #38BDF8; }"
+            "QStatusBar { background-color: #0F172A; color: #94A3B8; border-top: 1px solid #1E293B; padding: 3px 10px; }"
+            "QProgressBar { border: 1px solid #1E293B; border-radius: 5px; background-color: #0F172A; height: 8px; }"
+            "QProgressBar::chunk { background-color: #38BDF8; border-radius: 4px; }"
         );
     } else {
         qApp->setStyleSheet(
-            "QMainWindow, QDialog, QWidget { background-color: #f0f7ff; color: #0c4a6e; }"
-            "QMenuBar { background-color: #e0f2fe; color: #0369a1; border-bottom: 1px solid #bae6fd; }"
-            "QMenuBar::item:selected { background-color: #bae6fd; color: #0c4a6e; }"
-            "QMenu { background-color: #ffffff; color: #0c4a6e; border: 1px solid #bae6fd; }"
-            "QMenu::item:selected { background-color: #0284c7; color: #ffffff; }"
-            "QGroupBox { font-weight: bold; color: #0369a1; border: 1px solid #bae6fd; border-radius: 6px; margin-top: 10px; padding-top: 12px; background-color: #ffffff; }"
-            "QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 6px; color: #0284c7; }"
-            "QLabel, QCheckBox { color: #0c4a6e; background-color: transparent; }"
-            "QPushButton { background-color: #0284c7; color: #ffffff; border: none; border-radius: 4px; padding: 5px 10px; font-weight: 600; }"
-            "QPushButton:hover { background-color: #0369a1; }"
+            "QMainWindow, QDialog { background-color: #F1F5F9; color: #0F172A; font-family: 'Segoe UI', sans-serif; }"
+            "QWidget { color: #1E293B; font-family: 'Segoe UI', sans-serif; }"
+            "QMenuBar { background-color: #FFFFFF; color: #334155; border-bottom: 1px solid #E2E8F0; padding: 4px 8px; }"
+            "QMenuBar::item { padding: 5px 10px; border-radius: 6px; }"
+            "QMenuBar::item:selected { background-color: #E0F2FE; color: #0284C7; }"
+            "QMenu { background-color: #FFFFFF; color: #0F172A; border: 1px solid #E2E8F0; border-radius: 10px; padding: 6px; }"
+            "QMenu::item { padding: 6px 16px; border-radius: 6px; }"
+            "QMenu::item:selected { background-color: #0284C7; color: #FFFFFF; }"
+            "QFrame#TopBarCard, QFrame#GlassCard { background-color: #FFFFFF; border: 1px solid #E2E8F0; border-radius: 16px; }"
+            "QFrame#HeroBalanceCard { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #0C4A6E, stop:0.55 #0284C7, stop:1 #38BDF8); border: 1px solid rgba(2, 132, 199, 0.35); border-radius: 20px; }"
+            "QLabel#BrandPill { background-color: #E0F2FE; color: #0284C7; border: 1px solid #BAE6FD; border-radius: 10px; padding: 5px 11px; font-weight: 700; font-size: 12px; }"
+            "QLabel#HeroBigAmount { color: #FFFFFF; font-size: 28px; font-weight: 800; background: transparent; }"
+            "QLabel#HeroSubLabel { color: rgba(240, 249, 255, 0.85); font-size: 11px; font-weight: 600; background: transparent; }"
+            "QLabel#HeroStatVal { color: #FFFFFF; font-size: 13px; font-weight: 700; background: transparent; }"
+            "QLabel#SectionTitle { color: #0F172A; font-size: 14px; font-weight: 700; background: transparent; }"
+            "QLabel#QrFrameLabel { background-color: #FFFFFF; color: #0F172A; border-radius: 16px; padding: 12px; border: 1px solid #CBD5E1; }"
+            "QGroupBox { font-weight: 700; font-size: 13px; color: #0F172A; border: 1px solid #E2E8F0; border-radius: 16px; margin-top: 12px; padding: 14px 12px 12px 12px; background-color: #FFFFFF; }"
+            "QGroupBox::title { subcontrol-origin: margin; left: 14px; padding: 0 8px; color: #0284C7; }"
+            "QLabel, QCheckBox { color: #334155; background-color: transparent; }"
+            "QPushButton { background-color: #0284C7; color: #FFFFFF; border: none; border-radius: 10px; padding: 7px 14px; font-weight: 600; }"
+            "QPushButton:hover { background-color: #0369A1; }"
             "QPushButton:pressed { background-color: #075985; }"
-            "QLineEdit, QPlainTextEdit, QComboBox, QSpinBox, QTableWidget { border: 1px solid #7dd3fc; border-radius: 4px; padding: 4px; background-color: #ffffff; color: #0c4a6e; selection-background-color: #0284c7; selection-color: #ffffff; }"
-            "QHeaderView::section { background-color: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; padding: 4px; font-weight: 600; }"
-            "QTabWidget::pane { border: 1px solid #bae6fd; background-color: #ffffff; border-radius: 4px; }"
-            "QTabBar::tab { background-color: #e0f2fe; color: #0369a1; border: 1px solid #bae6fd; padding: 5px 12px; border-top-left-radius: 4px; border-top-right-radius: 4px; }"
-            "QTabBar::tab:selected { background-color: #0284c7; color: #ffffff; font-weight: 600; }"
-            "QStatusBar { background-color: #e0f2fe; color: #0369a1; border-top: 1px solid #bae6fd; }"
-            "QProgressBar { border: 1px solid #7dd3fc; border-radius: 3px; background-color: #ffffff; }"
-            "QProgressBar::chunk { background-color: #0284c7; }"
+            "QPushButton:disabled { background-color: #E2E8F0; color: #94A3B8; }"
+            "QPushButton#EmeraldBtn { background-color: #10B981; color: #FFFFFF; }"
+            "QPushButton#EmeraldBtn:hover { background-color: #059669; }"
+            "QPushButton#GhostBtn { background-color: #F1F5F9; color: #0F172A; border: 1px solid #CBD5E1; }"
+            "QPushButton#GhostBtn:hover { background-color: #E2E8F0; }"
+            "QPushButton#HeroActionBtn { background-color: rgba(255, 255, 255, 0.22); color: #FFFFFF; border: 1px solid rgba(255, 255, 255, 0.35); border-radius: 10px; padding: 6px 12px; }"
+            "QPushButton#HeroActionBtn:hover { background-color: rgba(255, 255, 255, 0.34); }"
+            "QLineEdit, QPlainTextEdit, QComboBox, QSpinBox { border: 1px solid #CBD5E1; border-radius: 10px; padding: 6px 10px; background-color: #FFFFFF; color: #0F172A; selection-background-color: #0284C7; selection-color: #FFFFFF; }"
+            "QLineEdit:focus, QPlainTextEdit:focus, QComboBox:focus, QSpinBox:focus { border: 1px solid #0284C7; }"
+            "QComboBox::drop-down { border: none; width: 22px; }"
+            "QTableWidget { border: 1px solid #E2E8F0; border-radius: 12px; background-color: #FFFFFF; alternate-background-color: #F8FAFC; color: #0F172A; gridline-color: transparent; selection-background-color: #E0F2FE; selection-color: #0369A1; }"
+            "QTableWidget::item { padding: 6px 8px; border-bottom: 1px solid #F1F5F9; }"
+            "QHeaderView::section { background-color: #F8FAFC; color: #64748B; border: none; padding: 7px 8px; font-weight: 700; font-size: 11px; }"
+            "QTabWidget::pane { border: none; background-color: transparent; margin-top: 6px; }"
+            "QTabBar::tab { background-color: #FFFFFF; color: #64748B; border: 1px solid #E2E8F0; padding: 8px 16px; margin-right: 6px; border-radius: 10px; font-weight: 600; }"
+            "QTabBar::tab:hover { color: #0F172A; }"
+            "QTabBar::tab:selected { background-color: #0284C7; color: #FFFFFF; border-color: #0284C7; }"
+            "QStatusBar { background-color: #FFFFFF; color: #64748B; border-top: 1px solid #E2E8F0; padding: 3px 10px; }"
+            "QProgressBar { border: 1px solid #CBD5E1; border-radius: 5px; background-color: #F8FAFC; height: 8px; }"
+            "QProgressBar::chunk { background-color: #0284C7; border-radius: 4px; }"
         );
     }
 }
@@ -532,15 +578,24 @@ static void apply_theme(bool dark_mode) {
 class QuickPayMainWindow : public QMainWindow {
 public:
     QuickPayMainWindow() {
-        setWindowTitle("QuickPay Core - Wallet & Quick Pay Barcode");
+        setWindowTitle("QuickPay Core — Quantum Wallet & Quick Pay");
         load_settings();
-        resize(880, 600);
+        resize(980, 680);
         setup_menus();
 
         auto* central = new QWidget(this);
         auto* root_layout = new QVBoxLayout(central);
+        root_layout->setContentsMargins(14, 12, 14, 10);
+        root_layout->setSpacing(12);
 
-        auto* top_bar = new QHBoxLayout();
+        auto* top_card = new QFrame();
+        top_card->setObjectName("TopBarCard");
+        auto* top_bar = new QHBoxLayout(top_card);
+        top_bar->setContentsMargins(12, 9, 12, 9);
+        top_bar->setSpacing(8);
+
+        auto* brand_lbl = new QLabel("QuickPay");
+        brand_lbl->setObjectName("BrandPill");
         net_combo_ = new QComboBox();
         net_combo_->addItem("testnet", QString("testnet"));
         net_combo_->addItem("mainnet", QString("mainnet"));
@@ -548,7 +603,7 @@ public:
         host_edit_ = new QLineEdit("127.0.0.1");
         host_edit_->setMaximumWidth(110);
         port_edit_ = new QLineEdit("28401");
-        port_edit_->setMaximumWidth(60);
+        port_edit_->setMaximumWidth(64);
         token_edit_ = new QLineEdit();
         token_edit_->setPlaceholderText("RPC Token");
         token_edit_->setEchoMode(QLineEdit::Password);
@@ -557,9 +612,11 @@ public:
         wallet_edit_->setMaximumWidth(155);
 
         node_toggle_btn_ = new QPushButton("Start Node");
+        node_toggle_btn_->setObjectName("EmeraldBtn");
         refresh_btn_ = new QPushButton("Refresh");
+        refresh_btn_->setObjectName("GhostBtn");
 
-        top_bar->addWidget(new QLabel("Net:"));
+        top_bar->addWidget(brand_lbl);
         top_bar->addWidget(net_combo_);
         top_bar->addWidget(new QLabel("Host:"));
         top_bar->addWidget(host_edit_);
@@ -570,7 +627,7 @@ public:
         top_bar->addWidget(wallet_edit_);
         top_bar->addWidget(node_toggle_btn_);
         top_bar->addWidget(refresh_btn_);
-        root_layout->addLayout(top_bar);
+        root_layout->addWidget(top_card);
 
         tabs_ = new QTabWidget();
         root_layout->addWidget(tabs_, 1);
@@ -607,6 +664,7 @@ public:
             last_ui_height_ = -1;
             last_ui_mempool_ = -1;
             last_ui_net_.clear();
+            reload_wallet_combos();
             update_unit_labels();
             if (embedded_node_ && !node_op_in_flight_.load()) {
                 toggle_embedded_node();
@@ -791,6 +849,116 @@ private:
         }
     }
 
+    std::string leaves_file_path() const {
+        std::string w = wallet_edit_ ? wallet_edit_->text().toStdString() : opt_wallet_path_.toStdString();
+        return w.empty() ? std::string("quickpay_wallet.leaves.json") : (w + ".leaves.json");
+    }
+
+    std::set<uint32_t> load_used_pq_leaves(const std::string& pubkey_hex) const {
+        std::set<uint32_t> out;
+        std::ifstream ifs(leaves_file_path(), std::ios::binary);
+        if (!ifs) return out;
+        try {
+            std::ostringstream oss;
+            oss << ifs.rdbuf();
+            JsonValue v = JsonValue::parse(oss.str());
+            const auto& obj = v.as_object();
+            auto it = obj.find(pubkey_hex);
+            if (it != obj.end() && it->second.is_array()) {
+                for (const auto& elem : it->second.as_array()) {
+                    if (elem.is_int() && elem.as_int() >= 0) {
+                        out.insert(static_cast<uint32_t>(elem.as_int()) % QuantumHashSignatureScheme::LEAF_COUNT);
+                    }
+                }
+            }
+        } catch (...) {}
+        return out;
+    }
+
+    void record_used_pq_leaf(const std::string& pubkey_hex, uint32_t leaf_idx) const {
+        std::string path = leaves_file_path();
+        JsonObject root;
+        {
+            std::ifstream ifs(path, std::ios::binary);
+            if (ifs) {
+                try {
+                    std::ostringstream oss;
+                    oss << ifs.rdbuf();
+                    JsonValue v = JsonValue::parse(oss.str());
+                    if (v.is_object()) root = v.as_object();
+                } catch (...) {}
+            }
+        }
+        std::set<uint32_t> used = load_used_pq_leaves(pubkey_hex);
+        used.insert(leaf_idx % static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT));
+        JsonArray arr;
+        for (uint32_t l : used) arr.emplace_back(static_cast<uint64_t>(l));
+        root[pubkey_hex] = JsonValue(std::move(arr));
+        try {
+            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+            if (ofs) ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+        } catch (...) {}
+    }
+
+    void merge_used_pq_leaves(const std::string& pubkey_hex, const std::vector<uint32_t>& extra) const {
+        if (extra.empty()) return;
+        std::string path = leaves_file_path();
+        JsonObject root;
+        {
+            std::ifstream ifs(path, std::ios::binary);
+            if (ifs) {
+                try {
+                    std::ostringstream oss;
+                    oss << ifs.rdbuf();
+                    JsonValue v = JsonValue::parse(oss.str());
+                    if (v.is_object()) root = v.as_object();
+                } catch (...) {}
+            }
+        }
+        std::set<uint32_t> used = load_used_pq_leaves(pubkey_hex);
+        size_t before = used.size();
+        for (uint32_t l : extra) {
+            used.insert(l % static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT));
+        }
+        if (used.size() == before) return;
+        JsonArray arr;
+        for (uint32_t l : used) arr.emplace_back(static_cast<uint64_t>(l));
+        root[pubkey_hex] = JsonValue(std::move(arr));
+        try {
+            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+            if (ofs) ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+        } catch (...) {}
+    }
+
+    void sync_used_pq_leaves_from_rpc(const std::string& addr, const std::string& pubkey_hex) {
+        if (!is_pq_pubkey_hex(pubkey_hex) || addr.empty()) return;
+        try {
+            JsonObject p;
+            p["address"] = JsonValue(addr);
+            p["limit"] = JsonValue(1);
+            JsonValue res = rpc_call("getaddresstxs", p);
+            if (!res.is_object()) return;
+            const auto& obj = res.as_object();
+            auto it = obj.find("used_pq_leaves");
+            if (it == obj.end() || !it->second.is_array()) return;
+            std::vector<uint32_t> extra;
+            for (const auto& elem : it->second.as_array()) {
+                if (elem.is_int() && elem.as_int() >= 0) {
+                    extra.push_back(static_cast<uint32_t>(elem.as_int()));
+                }
+            }
+            merge_used_pq_leaves(pubkey_hex, extra);
+        } catch (...) {}
+    }
+
+    int64_t next_unused_pq_leaf(const std::string& pubkey_hex) const {
+        std::set<uint32_t> used = load_used_pq_leaves(pubkey_hex);
+        for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+            if (used.count(i) == 0) return static_cast<int64_t>(i);
+        }
+        return -1;
+    }
+
     void load_settings() {
         QSettings s("QuickPay", "QuickPayCore");
         opt_autostart_ = s.value("autostart", false).toBool();
@@ -840,6 +1008,23 @@ private:
 
     bool is_mainnet_net() const {
         return net_combo_ && net_combo_->currentData().toString() == "mainnet";
+    }
+
+    std::string network_version_tag() const {
+        return is_mainnet_net() ? "00" : "01";
+    }
+
+    uint8_t address_prefix_byte() const {
+        return is_mainnet_net() ? MAINNET_ADDRESS_PREFIX_BYTE : TESTNET_ADDRESS_PREFIX_BYTE;
+    }
+
+    std::string display_address_for_network(const GuiWalletEntry& e) const {
+        if (!e.pubkey_hex.empty()) {
+            try {
+                return derive_qkh_address(hex_to_bytes(e.pubkey_hex), address_prefix_byte());
+            } catch (...) {}
+        }
+        return e.address;
     }
 
     QString main_unit_sym() const {
@@ -1557,7 +1742,7 @@ private:
         try {
             auto priv = gui_random_privkey();
             auto pub = derive_pq_public_key(priv);
-            std::string addr = derive_qkh_address(pub);
+            std::string addr = derive_qkh_address(pub, address_prefix_byte());
             wallet_entries_.push_back({lbl.trimmed().toStdString(), addr, bytes_to_hex(pub), bytes_to_hex(priv)});
             save_all_wallets();
             reload_wallet_combos();
@@ -1593,7 +1778,7 @@ private:
             auto pub = (key_type_choice == QMessageBox::Yes)
                            ? derive_pq_public_key(priv)
                            : gui_derive_pubkey(priv);
-            std::string addr = derive_qkh_address(pub);
+            std::string addr = derive_qkh_address(pub, address_prefix_byte());
             if (!find_wallet_entry(addr)) {
                 wallet_entries_.push_back({lbl.trimmed().toStdString(), addr, bytes_to_hex(pub), bytes_to_hex(priv)});
                 save_all_wallets();
@@ -1754,15 +1939,20 @@ private:
         }
         update_security_ui();
         auto populate = [&](QComboBox* cb) {
+            int prev_idx = cb->currentIndex();
             QString prev = cb->currentData().toString();
             cb->clear();
             for (const auto& e : wallet_entries_) {
+                std::string net_addr = display_address_for_network(e);
                 QString text = e.label.empty()
-                    ? QString::fromStdString(e.address)
-                    : QString::fromStdString(e.label + " (" + e.address + ")");
-                cb->addItem(text, QString::fromStdString(e.address));
+                    ? QString::fromStdString(net_addr)
+                    : QString::fromStdString(e.label + " (" + net_addr + ")");
+                cb->addItem(text, QString::fromStdString(net_addr));
             }
             int idx = cb->findData(prev);
+            if (idx < 0 && prev_idx >= 0 && prev_idx < cb->count()) {
+                idx = prev_idx;
+            }
             if (idx >= 0) cb->setCurrentIndex(idx);
         };
         populate(active_addr_combo_);
@@ -1773,7 +1963,7 @@ private:
 
     const GuiWalletEntry* find_wallet_entry(const std::string& addr) const {
         for (const auto& e : wallet_entries_) {
-            if (e.address == addr) return &e;
+            if (e.address == addr || display_address_for_network(e) == addr) return &e;
         }
         return nullptr;
     }
@@ -1805,43 +1995,90 @@ private:
     void setup_overview_tab() {
         auto* page = new QWidget();
         auto* lay = new QVBoxLayout(page);
+        lay->setContentsMargins(2, 6, 2, 2);
+        lay->setSpacing(12);
+
+        auto* hero = new QFrame();
+        hero->setObjectName("HeroBalanceCard");
+        auto* hero_lay = new QVBoxLayout(hero);
+        hero_lay->setContentsMargins(20, 18, 20, 18);
+        hero_lay->setSpacing(12);
 
         auto* addr_row = new QHBoxLayout();
+        addr_row->setSpacing(8);
         active_addr_combo_ = new QComboBox();
-        auto* new_addr_btn = new QPushButton("New Address");
-        auto* copy_addr_btn = new QPushButton("Copy Address");
-        auto* export_key_btn = new QPushButton("Export / Dump Key");
-        lock_wallet_btn_ = new QPushButton("Encrypt & Lock");
-        addr_row->addWidget(new QLabel("Active Address:"));
+        wallet_sec_lbl_ = new QLabel("Unencrypted (No Passphrase)");
+        wallet_sec_lbl_->setObjectName("HeroSubLabel");
+        auto* active_lbl = new QLabel("ACTIVE WALLET");
+        active_lbl->setObjectName("HeroSubLabel");
+        addr_row->addWidget(active_lbl);
         addr_row->addWidget(active_addr_combo_, 1);
-        addr_row->addWidget(new_addr_btn);
-        addr_row->addWidget(copy_addr_btn);
-        addr_row->addWidget(export_key_btn);
-        addr_row->addWidget(lock_wallet_btn_);
-        lay->addLayout(addr_row);
+        addr_row->addWidget(wallet_sec_lbl_);
+        hero_lay->addLayout(addr_row);
 
-        auto* bal_box = new QGroupBox("Balances");
-        auto* bal_form = new QFormLayout(bal_box);
-        spendable_lbl_ = new QLabel("0.00000000 QP");
-        immature_lbl_ = new QLabel("0.00000000 QP");
         total_lbl_ = new QLabel("0.00000000 QP");
-        nonce_lbl_ = new QLabel("0");
-        wallet_sec_lbl_ = new QLabel("Unencrypted (Insecure - No Passphrase)");
-        bal_form->addRow("Spendable:", spendable_lbl_);
-        bal_form->addRow("Immature (Mining):", immature_lbl_);
-        bal_form->addRow("Wallet Total:", total_lbl_);
-        bal_form->addRow("Account Nonce:", nonce_lbl_);
-        bal_form->addRow("Wallet Security:", wallet_sec_lbl_);
-        lay->addWidget(bal_box);
+        total_lbl_->setObjectName("HeroBigAmount");
+        hero_lay->addWidget(total_lbl_);
+
+        auto* stats_row = new QHBoxLayout();
+        stats_row->setSpacing(24);
+        auto make_stat = [&](const char* title, QLabel*& val_lbl, const char* init_txt) {
+            auto* box = new QVBoxLayout();
+            box->setSpacing(2);
+            auto* t = new QLabel(title);
+            t->setObjectName("HeroSubLabel");
+            val_lbl = new QLabel(init_txt);
+            val_lbl->setObjectName("HeroStatVal");
+            box->addWidget(t);
+            box->addWidget(val_lbl);
+            stats_row->addLayout(box);
+        };
+        make_stat("SPENDABLE", spendable_lbl_, "0.00000000 QP");
+        make_stat("IMMATURE (MINING)", immature_lbl_, "0.00000000 QP");
+        make_stat("ACCOUNT NONCE", nonce_lbl_, "0");
+        stats_row->addStretch(1);
+        hero_lay->addLayout(stats_row);
+
+        auto* action_row = new QHBoxLayout();
+        action_row->setSpacing(8);
+        auto* new_addr_btn = new QPushButton("+ New Address");
+        auto* copy_addr_btn = new QPushButton("Copy Address");
+        auto* export_key_btn = new QPushButton("Export Key");
+        lock_wallet_btn_ = new QPushButton("Encrypt & Lock");
+        new_addr_btn->setObjectName("HeroActionBtn");
+        copy_addr_btn->setObjectName("HeroActionBtn");
+        export_key_btn->setObjectName("HeroActionBtn");
+        lock_wallet_btn_->setObjectName("HeroActionBtn");
+        action_row->addWidget(new_addr_btn);
+        action_row->addWidget(copy_addr_btn);
+        action_row->addWidget(export_key_btn);
+        action_row->addWidget(lock_wallet_btn_);
+        action_row->addStretch(1);
+        hero_lay->addLayout(action_row);
+
+        lay->addWidget(hero);
+
+        auto* tx_card = new QFrame();
+        tx_card->setObjectName("GlassCard");
+        auto* tx_lay = new QVBoxLayout(tx_card);
+        tx_lay->setContentsMargins(14, 12, 14, 12);
+        tx_lay->setSpacing(8);
+        auto* tx_title = new QLabel("Recent Activity  (double-click row for details)");
+        tx_title->setObjectName("SectionTitle");
+        tx_lay->addWidget(tx_title);
 
         recent_tx_table_ = new QTableWidget(0, 6);
         recent_tx_table_->setHorizontalHeaderLabels({"Direction", "Amount", "Confirmations", "Height", "Counterparty", "Tx / Block Hash"});
         recent_tx_table_->horizontalHeader()->setStretchLastSection(true);
+        recent_tx_table_->verticalHeader()->setVisible(false);
+        recent_tx_table_->verticalHeader()->setDefaultSectionSize(34);
+        recent_tx_table_->setAlternatingRowColors(true);
+        recent_tx_table_->setShowGrid(false);
         recent_tx_table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
         recent_tx_table_->setSelectionBehavior(QAbstractItemView::SelectRows);
         recent_tx_table_->setSelectionMode(QAbstractItemView::SingleSelection);
-        lay->addWidget(new QLabel("Recent Transactions (double-click for details):"));
-        lay->addWidget(recent_tx_table_, 1);
+        tx_lay->addWidget(recent_tx_table_, 1);
+        lay->addWidget(tx_card, 1);
 
         connect(recent_tx_table_, &QTableWidget::cellDoubleClicked, this, [this](int row, int) {
             show_tx_detail_dialog(row);
@@ -2042,6 +2279,7 @@ private:
         send_deduct_fee_chk_->setChecked(true);
 
         auto* send_btn = new QPushButton("Sign & Broadcast Payment");
+        send_btn->setObjectName("EmeraldBtn");
 
         send_amt_form_lbl_ = new QLabel("Amount (" + main_unit_sym() + "):");
         send_fee_form_lbl_ = new QLabel("Fee (" + main_unit_sym() + "):");
@@ -2131,10 +2369,15 @@ private:
                 const GuiWalletEntry* e = find_wallet_entry(from_addr);
                 if (!e) throw std::runtime_error("Select a sender address in your wallet");
                 std::string to_addr = send_to_edit_->text().trimmed().toStdString();
-                if (!is_valid_qkh_address(to_addr)) throw std::runtime_error("Invalid recipient QKH address");
+                if (!is_valid_qkh_address_for_network(to_addr, network_version_tag())) {
+                    throw std::runtime_error(is_mainnet_net()
+                        ? "Invalid Mainnet QKH address (expected 0x3a prefix)"
+                        : "Invalid Testnet QKH address");
+                }
+                std::string from_net_addr = display_address_for_network(*e);
 
                 JsonObject bp;
-                bp["address"] = JsonValue(e->address);
+                bp["address"] = JsonValue(from_net_addr);
                 JsonValue bval = rpc_call("getbalance", bp);
                 const auto& bo = bval.as_object();
                 uint64_t nonce = cc_manual_nonce_chk_->isChecked()
@@ -2156,15 +2399,25 @@ private:
                     throw std::runtime_error("Legacy pre-Ed25519 wallet address detected. Create a new address in QuickPay Core Wallet v1.1.0 to send.");
                 }
 
+                const bool is_pq = is_pq_pubkey_hex(e->pubkey_hex);
+                int64_t pq_leaf = -1;
+                if (is_pq) {
+                    sync_used_pq_leaves_from_rpc(from_net_addr, e->pubkey_hex);
+                    pq_leaf = next_unused_pq_leaf(e->pubkey_hex);
+                    if (pq_leaf < 0) {
+                        throw std::runtime_error("All 128 WOTS+ one-time leaves for this key are exhausted. Create a new quantum address.");
+                    }
+                }
+
                 P2PTxQKH tx;
-                tx.from = e->address;
+                tx.from = from_net_addr;
                 tx.to = to_addr;
                 tx.amount = amt;
                 tx.fee = fee;
                 tx.nonce = nonce;
-                tx.script = is_pq_pubkey_hex(e->pubkey_hex) ? "76a91403" : "76a91400";
+                tx.script = is_pq ? "76a91403" : "76a91400";
                 tx.pubkey = e->pubkey_hex;
-                tx.sign(priv_bytes);
+                tx.sign(priv_bytes, default_signature_scheme(), pq_leaf);
 
                 int64_t min_fpw = 100;
                 try {
@@ -2185,16 +2438,17 @@ private:
 
                 QString summary = QString::fromStdString(
                     "Confirm QuickPay Transaction:\n\n"
-                    "From: " + e->address + "\n"
+                    "From: " + from_net_addr + "\n"
                     "To: " + to_addr + "\n"
-                    "Amount: " + amt.to_string() + " QP\n"
-                    "Fee: " + fee.to_string() + " QP\n"
-                    "Total Debit: " + total_debit.to_string() + " QP\n"
+                    "Amount: " + amt.to_string() + " " + main_unit_sym().toStdString() + "\n"
+                    "Fee: " + fee.to_string() + " " + main_unit_sym().toStdString() + "\n"
+                    "Total Debit: " + total_debit.to_string() + " " + main_unit_sym().toStdString() + "\n"
                     "Nonce: " + std::to_string(nonce));
                 if (QMessageBox::question(this, "Confirm Send", summary, QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) {
                     return;
                 }
 
+                if (is_pq && pq_leaf >= 0) record_used_pq_leaf(e->pubkey_hex, static_cast<uint32_t>(pq_leaf));
                 JsonObject sp;
                 sp["tx"] = JsonValue(tx.to_json_object());
                 JsonValue res = rpc_call("sendrawtransaction", sp);
@@ -2237,15 +2491,21 @@ private:
         left_lay->addLayout(lf);
 
         auto* gen_row = new QHBoxLayout();
+        auto* gen_qr_btn = new QPushButton("Generate Barcode");
+        gen_qr_btn->setObjectName("EmeraldBtn");
         auto* save_qr_btn = new QPushButton("Save (.bmp)");
         auto* copy_qr_btn = new QPushButton("Copy QPQR");
         auto* clear_qr_btn = new QPushButton("Clear");
+        save_qr_btn->setObjectName("GhostBtn");
+        clear_qr_btn->setObjectName("GhostBtn");
+        gen_row->addWidget(gen_qr_btn);
         gen_row->addWidget(save_qr_btn);
         gen_row->addWidget(copy_qr_btn);
         gen_row->addWidget(clear_qr_btn);
         left_lay->addLayout(gen_row);
 
         qr_image_lbl_ = new QLabel("Quick Pay Barcode Preview");
+        qr_image_lbl_->setObjectName("QrFrameLabel");
         qr_image_lbl_->setAlignment(Qt::AlignCenter);
         qr_image_lbl_->setWordWrap(true);
         qr_image_lbl_->setMinimumSize(220, 220);
@@ -2266,6 +2526,7 @@ private:
         auto* scan_row = new QHBoxLayout();
         auto* open_bmp_btn = new QPushButton("Open Barcode (.bmp)");
         auto* inspect_btn = new QPushButton("Verify Signature");
+        open_bmp_btn->setObjectName("GhostBtn");
         scan_row->addWidget(open_bmp_btn);
         scan_row->addWidget(inspect_btn);
         right_lay->addLayout(scan_row);
@@ -2280,6 +2541,7 @@ private:
         right_lay->addLayout(acc_form);
 
         auto* accept_btn = new QPushButton("Counter-Sign & Broadcast Payment");
+        accept_btn->setObjectName("EmeraldBtn");
         right_lay->addWidget(accept_btn);
         right_lay->addStretch(1);
 
@@ -2316,10 +2578,12 @@ private:
                 qr_image_lbl_->setText("Select a Payer wallet address.");
                 return;
             }
-            if (!is_valid_qkh_address(to_addr)) {
+            if (!is_valid_qkh_address_for_network(to_addr, network_version_tag())) {
                 ++qr_gen_seq_;
                 clear_barcode_preview();
-                qr_image_lbl_->setText("Invalid Recipient QKH address.");
+                qr_image_lbl_->setText(is_mainnet_net()
+                    ? "Invalid Mainnet QKH address (expected 0x3a prefix)."
+                    : "Invalid Testnet QKH address.");
                 return;
             }
             Decimal amt;
@@ -2350,23 +2614,28 @@ private:
             const std::string host = host_edit_->text().trimmed().toStdString();
             const uint16_t port = static_cast<uint16_t>(port_edit_->text().toUInt());
             const std::string token = token_edit_->text().toStdString();
-            const std::string from_a = e->address;
+            const std::string from_a = display_address_for_network(*e);
             const std::string pub_hex = e->pubkey_hex;
             const bool deduct = qr_deduct_fee_chk_->isChecked();
             const std::string m_sym = main_unit_sym().toStdString();
+            std::set<uint32_t> local_used = load_used_pq_leaves(pub_hex);
             qr_image_lbl_->setPixmap(QPixmap());
             qr_image_lbl_->setText("Generating Quick Pay Barcode...");
 
             std::thread([this, seq, host, port, token, from_a, to_addr, pub_hex, priv_bytes = std::move(priv_bytes),
-                         amt, deduct, m_sym, clear_barcode_preview]() mutable {
+                         amt, deduct, m_sym, local_used, clear_barcode_preview]() mutable {
                 struct QrResult {
                     bool ok = false;
                     std::string err;
                     std::string auto_fee;
                     std::string payload;
                     QrMatrix matrix;
+                    std::string pub_hex;
+                    int64_t used_leaf = -1;
+                    std::vector<uint32_t> chain_leaves;
                 };
                 QrResult res;
+                res.pub_hex = pub_hex;
                 try {
                     auto bg_call = [&](const std::string& m, const JsonObject& p) -> JsonValue {
                         JsonValue resp = RpcClient::call(host, port, m, p, token);
@@ -2394,6 +2663,39 @@ private:
                     bp["address"] = JsonValue(from_a);
                     JsonValue br = bg_call("getbalance", bp);
                     uint64_t nonce = static_cast<uint64_t>(br.as_object().at("nonce").as_int());
+                    Decimal spendable = Decimal::parse(br.as_object().at("balance").as_string());
+                    Decimal total_debit = amt + fee;
+                    if (spendable < total_debit) {
+                        throw std::runtime_error("Insufficient spendable balance (" + spendable.to_string() + " " + m_sym +
+                                                 " < " + total_debit.to_string() + " " + m_sym + ")");
+                    }
+
+                    if (is_pq_pubkey_hex(pub_hex)) {
+                        try {
+                            JsonObject ap;
+                            ap["address"] = JsonValue(from_a);
+                            ap["limit"] = JsonValue(1);
+                            JsonValue ar = bg_call("getaddresstxs", ap);
+                            if (ar.is_object() && ar.as_object().count("used_pq_leaves") && ar.as_object().at("used_pq_leaves").is_array()) {
+                                for (const auto& elem : ar.as_object().at("used_pq_leaves").as_array()) {
+                                    if (elem.is_int() && elem.as_int() >= 0) {
+                                        uint32_t l = static_cast<uint32_t>(elem.as_int()) % QuantumHashSignatureScheme::LEAF_COUNT;
+                                        res.chain_leaves.push_back(l);
+                                        local_used.insert(l);
+                                    }
+                                }
+                            }
+                        } catch (...) {}
+                        for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+                            if (local_used.count(i) == 0) {
+                                res.used_leaf = static_cast<int64_t>(i);
+                                break;
+                            }
+                        }
+                        if (res.used_leaf < 0) {
+                            throw std::runtime_error("All 128 WOTS+ one-time leaves for this key are exhausted. Create a new quantum address.");
+                        }
+                    }
 
                     P2PTxQKH tx;
                     tx.from = from_a;
@@ -2403,7 +2705,7 @@ private:
                     tx.nonce = nonce;
                     tx.script = P2PTxQKH::QR_MUTUAL_SCRIPT;
                     tx.pubkey = pub_hex;
-                    tx.sign(priv_bytes);
+                    tx.sign(priv_bytes, default_signature_scheme(), res.used_leaf);
 
                     res.payload = tx.to_qr_payload();
                     std::string barcode_payload = tx.to_qr_barcode_string();
@@ -2419,6 +2721,9 @@ private:
 
                 QMetaObject::invokeMethod(this, [this, seq, res = std::move(res), clear_barcode_preview]() {
                     if (shutting_down_.load() || seq != qr_gen_seq_.load()) return;
+                    if (!res.chain_leaves.empty()) {
+                        merge_used_pq_leaves(res.pub_hex, res.chain_leaves);
+                    }
                     if (!res.auto_fee.empty()) {
                         qr_fee_edit_->setText(QString::fromStdString(res.auto_fee));
                     }
@@ -2426,6 +2731,9 @@ private:
                         clear_barcode_preview();
                         qr_image_lbl_->setText(QString::fromStdString(res.err));
                         return;
+                    }
+                    if (res.used_leaf >= 0) {
+                        record_used_pq_leaf(res.pub_hex, static_cast<uint32_t>(res.used_leaf));
                     }
                     last_qr_payload_ = QString::fromStdString(res.payload);
                     qr_payload_out_->setPlainText(last_qr_payload_);
@@ -2435,24 +2743,14 @@ private:
             }).detach();
         };
 
-        auto* qr_debounce = new QTimer(this);
-        qr_debounce->setSingleShot(true);
-        qr_debounce->setInterval(400);
-        connect(qr_debounce, &QTimer::timeout, this, [auto_generate_barcode]() {
+        connect(gen_qr_btn, &QPushButton::clicked, this, [auto_generate_barcode]() {
             auto_generate_barcode();
         });
-
-        connect(qr_from_combo_, &QComboBox::currentIndexChanged, this, [auto_generate_barcode](int) {
-            auto_generate_barcode();
+        connect(qr_from_combo_, &QComboBox::currentIndexChanged, this, [clear_barcode_preview](int) {
+            clear_barcode_preview();
         });
-        connect(qr_deduct_fee_chk_, &QCheckBox::toggled, this, [auto_generate_barcode](bool) {
-            auto_generate_barcode();
-        });
-        connect(qr_to_edit_, &QLineEdit::textChanged, this, [qr_debounce](const QString&) {
-            qr_debounce->start();
-        });
-        connect(qr_amt_edit_, &QLineEdit::textChanged, this, [qr_debounce](const QString&) {
-            qr_debounce->start();
+        connect(qr_deduct_fee_chk_, &QCheckBox::toggled, this, [clear_barcode_preview](bool) {
+            clear_barcode_preview();
         });
         connect(clear_qr_btn, &QPushButton::clicked, this, [this, clear_barcode_preview]() {
             qr_to_edit_->clear();
@@ -2491,7 +2789,7 @@ private:
                 P2PTxQKH tx = P2PTxQKH::from_qr_payload(qr_scan_input_->toPlainText().trimmed().toStdString());
                 bool pub_ok = false;
                 try {
-                    pub_ok = (derive_qkh_address(hex_to_bytes(tx.pubkey)) == tx.from);
+                    pub_ok = pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, network_version_tag());
                 } catch (...) {
                     pub_ok = false;
                 }
@@ -2531,13 +2829,23 @@ private:
                 const bool payer_sig_ok = is_pq_pubkey_hex(tx.pubkey)
                     ? quantum_signature_scheme().verify(tx.pubkey, tx.signing_payload_bytes(), tx.sig)
                     : default_signature_scheme().verify(tx.pubkey, tx.signing_payload_bytes(), tx.sig);
-                if (derive_qkh_address(hex_to_bytes(tx.pubkey)) != tx.from || !payer_sig_ok) {
+                if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, network_version_tag()) || !payer_sig_ok) {
                     throw std::runtime_error("Payer signature in Quick Pay Barcode is invalid");
                 }
-                if (tx.to != rec->address) {
-                    throw std::runtime_error("Quick Pay Barcode Recipient (" + tx.to + ") does not match selected wallet address (" + rec->address + ")");
+                std::string rec_net_addr = display_address_for_network(*rec);
+                if (tx.to != rec_net_addr) {
+                    throw std::runtime_error("Quick Pay Barcode Recipient (" + tx.to + ") does not match selected wallet address (" + rec_net_addr + ")");
                 }
-                tx.counter_sign_recipient(rec_priv, rec->pubkey_hex);
+                int64_t rec_leaf = -1;
+                if (is_pq_pubkey_hex(rec->pubkey_hex)) {
+                    sync_used_pq_leaves_from_rpc(rec_net_addr, rec->pubkey_hex);
+                    rec_leaf = next_unused_pq_leaf(rec->pubkey_hex);
+                    if (rec_leaf < 0) {
+                        throw std::runtime_error("All 128 WOTS+ one-time leaves for this recipient key are exhausted. Create a new quantum address.");
+                    }
+                }
+                tx.counter_sign_recipient(rec_priv, rec->pubkey_hex, default_signature_scheme(), rec_leaf);
+                if (rec_leaf >= 0) record_used_pq_leaf(rec->pubkey_hex, static_cast<uint32_t>(rec_leaf));
                 JsonObject sp;
                 sp["tx"] = JsonValue(tx.to_json_object());
                 JsonValue res = rpc_call("sendrawtransaction", sp);
@@ -2718,7 +3026,7 @@ private:
         std::vector<std::string> wallet_addrs;
         wallet_addrs.reserve(wallet_entries_.size());
         for (const auto& e : wallet_entries_) {
-            wallet_addrs.push_back(e.address);
+            wallet_addrs.push_back(display_address_for_network(e));
         }
 
         const int64_t prev_h = last_ui_height_;

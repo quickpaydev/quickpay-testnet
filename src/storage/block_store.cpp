@@ -114,7 +114,9 @@ void BlockStore::append_pack_record(const std::string& block_hash, const std::st
     }
 
     std::string pfile = pack_file_path(active_pack_id_);
-    uint64_t offset = fs::exists(pfile) ? fs::file_size(pfile) : 0ULL;
+    uint64_t offset = (active_pack_size_ > 0)
+        ? active_pack_size_
+        : (fs::exists(pfile) ? fs::file_size(pfile) : 0ULL);
 
     uint8_t hdr[PACK_RECORD_HDR_SIZE];
     std::memcpy(hdr, PACK_MAGIC, 4);

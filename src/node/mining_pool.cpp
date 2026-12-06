@@ -9,21 +9,21 @@ namespace quickpay {
 
 MiningPool::MiningPool(QuickPayNode& node, PoolConfig config)
     : node_(node), config_(std::move(config)) {
-    if (!is_valid_qkh_address(config_.pool_qkh)) {
-        throw std::invalid_argument("Invalid pool_qkh address");
+    if (!is_valid_qkh_address_for_network(config_.pool_qkh, node_.network_params().version_tag)) {
+        throw std::invalid_argument("Invalid pool_qkh address for active network");
     }
 }
 
 void MiningPool::allow_worker(const std::string& worker_qkh) {
-    if (!is_valid_qkh_address(worker_qkh)) {
-        throw std::invalid_argument("Invalid worker QKH address");
+    if (!is_valid_qkh_address_for_network(worker_qkh, node_.network_params().version_tag)) {
+        throw std::invalid_argument("Invalid worker QKH address for active network");
     }
     std::lock_guard<std::mutex> lk(mu_);
     allowed_workers_.insert(worker_qkh);
 }
 
 bool MiningPool::is_authorized_unlocked(const std::string& worker_qkh, const std::string& token) const {
-    if (!is_valid_qkh_address(worker_qkh)) return false;
+    if (!is_valid_qkh_address_for_network(worker_qkh, node_.network_params().version_tag)) return false;
     if (config_.mode == PoolMode::Public) return true;
     if (!config_.private_token.empty() && token != config_.private_token) return false;
     if (!allowed_workers_.empty() && allowed_workers_.count(worker_qkh) == 0) return false;
@@ -114,7 +114,7 @@ ShareResult MiningPool::submit_share(const std::string& worker_qkh,
 
     candidate.header.nonce = nonce;
     std::string h = candidate.header.compute_block_hash();
-    if (h.size() < share_diff.size() || h.compare(0, share_diff.size(), share_diff) != 0) {
+    if (h.size() < share_diff.size() || h.compare(0, share_diff.size(), share_diff) > 0) {
         return {false, false, h, "Share does not meet share difficulty"};
     }
 
@@ -125,7 +125,7 @@ ShareResult MiningPool::submit_share(const std::string& worker_qkh,
     }
 
     const std::string& net_diff = candidate.header.difficulty_prefix;
-    if (h.size() >= net_diff.size() && h.compare(0, net_diff.size(), net_diff) == 0) {
+    if (h.size() >= net_diff.size() && h.compare(0, net_diff.size(), net_diff) <= 0) {
         candidate.header.block_hash = h;
         ValidationResult vr = node_.submit_wire_block(candidate.serialize_wire());
         if (vr.valid) {
@@ -145,7 +145,18 @@ std::map<std::string, Decimal> MiningPool::calculate_payouts(const Decimal& dist
     if (total_shares_ == 0) return payouts;
     int64_t total_units = distributable_reward.raw();
     for (const auto& kv : shares_by_worker_) {
-        int64_t share_units = (total_units * static_cast<int64_t>(kv.second)) / static_cast<int64_t>(total_shares_);
+#ifdef __SIZEOF_INT128__
+        __extension__ using qp_u128 = unsigned __int128;
+        qp_u128 prod = static_cast<qp_u128>(total_units) * static_cast<qp_u128>(kv.second);
+        int64_t share_units = static_cast<int64_t>(prod / static_cast<qp_u128>(total_shares_));
+#else
+        uint64_t a = static_cast<uint64_t>(total_units);
+        uint64_t b = kv.second;
+        uint64_t d = total_shares_;
+        uint64_t q = b / d;
+        uint64_t r = b % d;
+        int64_t share_units = static_cast<int64_t>(a * q + (a * r) / d);
+#endif
         payouts[kv.first] = Decimal::from_raw(share_units);
     }
     return payouts;

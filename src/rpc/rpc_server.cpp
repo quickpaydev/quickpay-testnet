@@ -62,9 +62,9 @@ bool read_http_message(TcpStream& stream, std::string& out_headers_lower, std::s
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 
     size_t content_len = 0;
-    size_t cl_pos = out_headers_lower.find("content-length:");
+    size_t cl_pos = out_headers_lower.find("\r\ncontent-length:");
     if (cl_pos != std::string::npos) {
-        size_t val_start = cl_pos + 15;
+        size_t val_start = cl_pos + 17;
         size_t line_end = out_headers_lower.find("\r\n", val_start);
         std::string val_str = out_headers_lower.substr(val_start, line_end - val_start);
         size_t first = val_str.find_first_not_of(" \t");
@@ -99,9 +99,9 @@ bool read_http_message(TcpStream& stream, std::string& out_headers_lower, std::s
 
 bool check_bearer_auth(const std::string& headers_raw, const std::string& headers_lower, const std::string& expected_token) {
     if (expected_token.empty()) return true;
-    size_t pos = headers_lower.find("authorization:");
+    size_t pos = headers_lower.find("\r\nauthorization:");
     if (pos == std::string::npos) return false;
-    size_t val_start = pos + 14;
+    size_t val_start = pos + 16;
     size_t line_end = headers_raw.find("\r\n", val_start);
     std::string val = headers_raw.substr(val_start, line_end - val_start);
     size_t first = val.find_first_not_of(" \t");
@@ -120,6 +120,8 @@ std::string build_http_response(int status_code, const std::string& json_body) {
     std::ostringstream oss;
     oss << "HTTP/1.1 " << status_code << " " << reason << "\r\n"
         << "Content-Type: application/json\r\n"
+        << "X-Content-Type-Options: nosniff\r\n"
+        << "Cache-Control: no-store\r\n"
         << "Content-Length: " << json_body.size() << "\r\n"
         << "Connection: close\r\n\r\n"
         << json_body;
@@ -136,6 +138,10 @@ RpcServer::~RpcServer() {
 }
 
 void RpcServer::start() {
+    if (!mining_only_ && auth_token_.empty() &&
+        bind_addr_ != "127.0.0.1" && bind_addr_ != "::1" && bind_addr_ != "localhost") {
+        throw std::runtime_error("Refusing to bind non-loopback RPC without --rpc-token");
+    }
     if (running_.exchange(true)) return;
     listener_.bind_and_listen(bind_addr_, requested_port_);
     bound_port_.store(listener_.bound_port());
@@ -146,14 +152,32 @@ void RpcServer::stop() {
     if (!running_.exchange(false)) return;
     listener_.close();
     if (accept_thread_.joinable()) accept_thread_.join();
+    for (int i = 0; i < 50 && active_clients_.load() > 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
 }
 
 void RpcServer::accept_loop() {
     while (running_.load()) {
         TcpStream client = listener_.accept_one(150);
         if (!client.is_open()) continue;
+        if (active_clients_.load() >= 32) {
+            client.close();
+            continue;
+        }
         client.set_timeout_ms(3000);
-        handle_http_client(std::move(client));
+        active_clients_.fetch_add(1);
+        std::thread([this, c = std::move(client)]() mutable {
+            struct Guard {
+                std::atomic<size_t>& cnt;
+                ~Guard() { cnt.fetch_sub(1); }
+            } guard{active_clients_};
+            if (running_.load()) {
+                handle_http_client(std::move(c));
+            } else {
+                c.close();
+            }
+        }).detach();
     }
 }
 
@@ -358,7 +382,7 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
             if (pub_bytes.size() != 32 && pub_bytes.size() != 33 && pub_bytes.size() != 65) {
                 return make_rpc_err(id, -32602, "Invalid 'pubkey' length (expected compressed 33-byte or 32-byte key)");
             }
-            addr = derive_qkh_address(pub_bytes);
+            addr = derive_qkh_address(pub_bytes, node_.network_params().address_prefix_byte);
             pubkey_out = std::move(pub_hex);
         } else {
             return make_rpc_err(id, -32602, "Missing 'address' or 'pubkey' parameter");
@@ -419,7 +443,7 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
             if (pub_bytes.size() != 32 && pub_bytes.size() != 33 && pub_bytes.size() != 65) {
                 return make_rpc_err(id, -32602, "Invalid 'pubkey' length (expected compressed 33-byte or 32-byte key)");
             }
-            addr = derive_qkh_address(pub_bytes);
+            addr = derive_qkh_address(pub_bytes, node_.network_params().address_prefix_byte);
             pubkey_out = std::move(pub_hex);
         } else {
             return make_rpc_err(id, -32602, method == "getaddresstxs" ? "Missing 'address' or 'pubkey' parameter" : "Missing 'pubkey' parameter");
@@ -452,6 +476,11 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         res["balance"] = JsonValue(node_.balance_of(addr).to_string());
         res["immature_balance"] = JsonValue(node_.immature_balance_of(addr).to_string());
         res["nonce"] = JsonValue(node_.nonce_of(addr));
+        JsonArray used_leaves_arr;
+        for (uint32_t l : node_.used_pq_leaves_for_address(addr)) {
+            used_leaves_arr.emplace_back(static_cast<uint64_t>(l));
+        }
+        res["used_pq_leaves"] = JsonValue(std::move(used_leaves_arr));
         res["transactions"] = JsonValue(std::move(arr));
         res["tx_count"] = JsonValue(static_cast<uint64_t>(records.size()));
         return make_rpc_ok(id, JsonValue(std::move(res)));

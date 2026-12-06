@@ -91,6 +91,7 @@ private:
     struct BlockEntry {
         Block block;
         uint64_t cumulative_work = 0;
+        int64_t asert_diff_sec = 0;
     };
 
     std::string network_version_;
@@ -108,6 +109,7 @@ private:
     std::map<uint64_t, std::string> checkpoints_;
 
     static uint64_t block_work(const Block& b);
+    int64_t compute_asert_diff_sec(const Block& block) const;
 
     ValidationResult validate_context_free(const Block& block,
                                            const std::string& seg1_tlv,

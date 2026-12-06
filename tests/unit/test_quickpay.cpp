@@ -48,6 +48,21 @@ static void test_decimal_quantization_round_half_up() {
 
 static void test_networks_and_qkh_address() {
     assert(get_network_params(NetworkType::Mainnet).version_tag == "00");
+    assert(get_network_params(NetworkType::Mainnet).address_prefix_byte == 0x3a);
+    assert(get_network_params(NetworkType::Testnet).address_prefix_byte == 0x78);
+    {
+        std::vector<uint8_t> vec_src = hex_to_bytes("0abd73d439ac57c49a438f609342df72f35934e912");
+        assert(derive_qkh_address(vec_src, 0x3a) == "QNEUpZJr67rcjjae2KCCGi9NDZYuTFFbDF");
+        assert(derive_qkh_address(vec_src, 0x02) == "qJhgUciL1uYwTmnepYM7guJyK85e8awVw");
+        assert(derive_qkh_address(vec_src, 0x78)[0] == 'q');
+        assert(derive_qkh_address(std::vector<uint8_t>(33, 0xff), 0x78)[0] == 'q');
+        assert(derive_qkh_address(std::vector<uint8_t>(33, 0x01), 0x3a)[0] == 'Q');
+        assert(is_valid_qkh_address_for_network("QNEUpZJr67rcjjae2KCCGi9NDZYuTFFbDF", "00"));
+        assert(!is_valid_qkh_address_for_network("qJhgUciL1uYwTmnepYM7guJyK85e8awVw", "00"));
+        assert(!is_valid_qkh_address_for_network("QhGgkKF5wuyYwVqXge77MRv9r6xYE75Zizp", "00"));
+        assert(is_valid_qkh_address_for_network("qJhgUciL1uYwTmnepYM7guJyK85e8awVw", "01"));
+        assert(is_valid_qkh_address_for_network("QhGgkKF5wuyYwVqXge77MRv9r6xYE75Zizp", "01"));
+    }
     assert(get_network_params(NetworkType::Testnet).version_tag == "01");
     assert(get_network_params(NetworkType::Regtest).version_tag == "02");
 
@@ -142,7 +157,7 @@ static void test_assert_diff_and_tamper_verification() {
 
     Block wrong_net = Block::mine(
         "00", "0", 6, chain.tip().header.block_hash, t0 + 60,
-        miner, Decimal::parse("100.00000000"), "0", {});
+        derive_qkh_address(pk_miner, 0x3a), Decimal::parse("100.00000000"), "0", {});
     assert(!chain.validate_wire_block(wrong_net.serialize_wire()).valid);
 
     QuickPayChain tight_chain("02", 200);
@@ -242,10 +257,31 @@ static void test_halving_diff_adjustment_and_antihack() {
 
     assert(chain.expected_difficulty_prefix() == "0");
 
+    // Verify ASERT re-anchoring recovers immediately after a long downtime gap
+    // instead of locking at floor difficulty for thousands of fast blocks.
+    uint64_t pause_ts = chain.tip().header.timestamp + 60000ULL;
+    Block post_pause = Block::mine(
+        "02", "0", 16, chain.tip().header.block_hash, pause_ts,
+        miner, chain.expected_block_reward(16), chain.expected_difficulty_prefix(), {});
+    assert(chain.submit_wire_block(post_pause.serialize_wire()).valid);
+    assert(chain.expected_difficulty_prefix() == "0");
+
+    for (uint64_t h = 17; h <= 22; ++h) {
+        std::string req_d = chain.expected_difficulty_prefix();
+        Block fb = Block::mine(
+            "02", "0", h, chain.tip().header.block_hash, chain.tip().header.timestamp + 1,
+            miner, chain.expected_block_reward(h), req_d, {});
+        assert(chain.submit_wire_block(fb.serialize_wire()).valid);
+    }
+    assert(pad12(chain.expected_difficulty_prefix()) < "0c0000000000");
+
+    assert(active_protocol_at("01", 11259).version == 5);
+    assert(active_protocol_at("01", 11260).version == 6);
+
     QuickPayChain mainnet("00", DEFAULT_MAX_BLOCK_WEIGHT);
     Block weak_genesis = Block::mine(
         "00", "0", 0, std::string(64, '0'), t0,
-        miner, Decimal::parse("100.00000000"), "0", {});
+        derive_qkh_address(pk_miner, 0x3a), Decimal::parse("100.00000000"), "0", {});
     assert(!mainnet.submit_wire_block(weak_genesis.serialize_wire()).valid);
 
     QuickPayChain steady_chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
@@ -365,7 +401,7 @@ static void test_qr_payment_protocol_and_bmp() {
     assert(chain.balance_of(bob).to_string() == "20.00000000");
 
     std::string msg = TESTNET_GENESIS_MESSAGE;
-    std::string expected_burn = derive_qkh_address(std::vector<uint8_t>(msg.begin(), msg.end()));
+    std::string expected_burn = derive_legacy_qh_address(std::vector<uint8_t>(msg.begin(), msg.end()));
     assert(expected_burn == TESTNET_GENESIS_BURN_ADDR);
 
     QuickPayChain testnet("01", DEFAULT_MAX_BLOCK_WEIGHT);
@@ -528,6 +564,12 @@ static void test_quantum_resistant_pq_sha3() {
     assert(pq_tx.sig.size() == QuantumHashSignatureScheme::SIG_HEX_LEN);
     assert(pq_tx.verify_signature());
 
+    // Verify signing with explicit non-nonce leaf index works for nonce 0 retries / counter-sign separation
+    P2PTxQKH pq_retry = pq_tx;
+    pq_retry.sign(sk_pq, default_signature_scheme(), 11);
+    assert(pq_retry.sig.rfind("0b000000", 0) == 0);
+    assert(pq_retry.verify_signature());
+
     // Verify canonical JSON / RPC round-trip preserves PQ signature validity
     std::string pq_rpc_json = JsonValue(pq_tx.to_json_object()).dump_canonical();
     P2PTxQKH pq_roundtrip = P2PTxQKH::from_json(JsonValue::parse(pq_rpc_json));
@@ -593,6 +635,13 @@ static void test_quantum_resistant_pq_sha3() {
                                pq_addr, Decimal::parse("100.00000000"), "0", {pq_tx});
     assert(pq_chain.submit_wire_block(tx_blk.serialize_wire()).valid);
     assert(pq_chain.balance_of(bob_addr).to_string() == "5.00000000");
+
+    // Verify legacy Qh... checksum validation rejects tampered addresses
+    std::string tampered_qh = TESTNET_GENESIS_BURN_ADDR;
+    tampered_qh.back() = (tampered_qh.back() == 'p') ? 'q' : 'p';
+    assert(is_valid_qkh_address(TESTNET_GENESIS_BURN_ADDR));
+    assert(!is_valid_qkh_address(tampered_qh));
+    assert(!is_valid_qkh_address_for_network(tampered_qh, "01"));
 }
 
 int main() {

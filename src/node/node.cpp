@@ -12,6 +12,75 @@
 
 namespace quickpay {
 
+namespace {
+
+bool parse_ipv4_octets(const std::string& s, unsigned int out[4]) {
+    size_t pos = 0;
+    for (int part = 0; part < 4; ++part) {
+        if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') return false;
+        unsigned int val = 0;
+        size_t digits = 0;
+        while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+            val = val * 10 + static_cast<unsigned int>(s[pos] - '0');
+            if (val > 255) return false;
+            ++pos;
+            ++digits;
+            if (digits > 3) return false;
+        }
+        out[part] = val;
+        if (part < 3) {
+            if (pos >= s.size() || s[pos] != '.') return false;
+            ++pos;
+        }
+    }
+    return pos == s.size();
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s;
+}
+
+bool is_routable_peer_host(const std::string& raw_host, NetworkType network) {
+    if (network == NetworkType::Regtest) return true;
+    std::string host = raw_host;
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        host = host.substr(1, host.size() - 2);
+    }
+    host = to_lower_ascii(std::move(host));
+    if (host.empty() || host == "localhost" || host == "0.0.0.0" || host == "::" || host == "::1") {
+        return false;
+    }
+    unsigned int oct[4]{};
+    if (parse_ipv4_octets(host, oct)) {
+        if (oct[0] == 0) return false;                                 // 0.0.0.0/8
+        if (oct[0] == 10) return false;                                // 10.0.0.0/8 (RFC1918 / private net)
+        if (oct[0] == 127) return false;                               // 127.0.0.0/8 (loopback)
+        if (oct[0] == 169 && oct[1] == 254) return false;              // 169.254.0.0/16 (link-local)
+        if (oct[0] == 172 && oct[1] >= 16 && oct[1] <= 31) return false; // 172.16.0.0/12 (RFC1918)
+        if (oct[0] == 192 && oct[1] == 168) return false;              // 192.168.0.0/16 (RFC1918)
+        if (oct[0] == 100 && oct[1] >= 64 && oct[1] <= 127) return false; // 100.64.0.0/10 (CGNAT)
+        return true;
+    }
+    if (host.rfind("fe80:", 0) == 0 || host.rfind("fc", 0) == 0 || host.rfind("fd", 0) == 0) {
+        return false;
+    }
+    if (host.rfind("::ffff:", 0) == 0) {
+        return is_routable_peer_host(host.substr(7), network);
+    }
+    return true;
+}
+
+std::string extract_host_from_endpoint(const std::string& ep) {
+    auto colon = ep.rfind(':');
+    if (colon == std::string::npos || colon == 0) return "";
+    return ep.substr(0, colon);
+}
+
+} // namespace
+
 void QuickPayNode::emit_log(const std::string& category, const std::string& msg) const {
     if (!config_.on_log) return;
     auto now = std::chrono::system_clock::now();
@@ -107,12 +176,23 @@ void QuickPayNode::load_known_peers() {
         oss << ifs.rdbuf();
         JsonValue v = JsonValue::parse(oss.str());
         const auto& arr = v.as_object().at("peers").as_array();
+        bool pruned = false;
         std::lock_guard<std::mutex> lk(peers_mu_);
         for (const auto& item : arr) {
             const std::string& ep = item.as_string();
             auto colon = ep.rfind(':');
-            if (colon == std::string::npos || colon == 0 || colon + 1 >= ep.size()) continue;
+            if (colon == std::string::npos || colon == 0 || colon + 1 >= ep.size()) {
+                pruned = true;
+                continue;
+            }
+            if (!is_routable_peer_host(ep.substr(0, colon), config_.network)) {
+                pruned = true;
+                continue;
+            }
             known_peers_.insert(ep);
+        }
+        if (pruned) {
+            save_known_peers_unlocked();
         }
     } catch (...) {
     }
@@ -148,6 +228,7 @@ void QuickPayNode::record_known_peer(const std::string& ep) {
     auto colon = ep.rfind(':');
     if (colon == std::string::npos || colon == 0 || colon + 1 >= ep.size()) return;
     std::string host = ep.substr(0, colon);
+    if (!is_routable_peer_host(host, config_.network)) return;
     int port_num = 0;
     try {
         port_num = std::stoi(ep.substr(colon + 1));
@@ -161,6 +242,7 @@ void QuickPayNode::record_known_peer(const std::string& ep) {
     }
     std::lock_guard<std::mutex> lk(peers_mu_);
     if (banned_endpoints_.count(ep)) return;
+    if (known_peers_.size() >= 256) return;
     if (known_peers_.insert(ep).second) {
         save_known_peers_unlocked();
     }
@@ -198,7 +280,7 @@ void QuickPayNode::start() {
 
     for (const auto& seed : config_.seed_peers) {
         try {
-            connect_peer(seed.first, seed.second);
+            connect_peer_async(seed.first, seed.second);
         } catch (...) {
 
         }
@@ -215,10 +297,12 @@ void QuickPayNode::start() {
     for (const auto& ep : initial_known) {
         auto colon = ep.rfind(':');
         if (colon == std::string::npos || colon == 0 || colon + 1 >= ep.size()) continue;
+        std::string host = ep.substr(0, colon);
+        if (!is_routable_peer_host(host, config_.network)) continue;
         try {
             int p = std::stoi(ep.substr(colon + 1));
             if (p > 0 && p <= 65535) {
-                connect_peer(ep.substr(0, colon), static_cast<uint16_t>(p));
+                connect_peer_async(host, static_cast<uint16_t>(p));
             }
         } catch (...) {}
     }
@@ -244,6 +328,10 @@ void QuickPayNode::stop() {
     if (accept_thread_.joinable()) accept_thread_.join();
     if (mining_thread_.joinable()) mining_thread_.join();
 
+    while (active_dials_.load() > 0) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
     std::vector<std::pair<std::shared_ptr<PeerConn>, std::thread>> threads_to_join;
     {
         std::lock_guard<std::mutex> lk(peers_mu_);
@@ -259,6 +347,7 @@ void QuickPayNode::stop() {
 void QuickPayNode::accept_loop() {
     auto last_ping = std::chrono::steady_clock::now();
     auto last_seed_check = last_ping;
+    auto last_sync_check = last_ping;
     auto last_addr_refresh = last_ping;
     while (running_.load()) {
         auto now = std::chrono::steady_clock::now();
@@ -288,18 +377,22 @@ void QuickPayNode::accept_loop() {
             if (!config_.seed_peers.empty()) {
                 for (const auto& sp : config_.seed_peers) {
                     std::string ep = sp.first + ":" + std::to_string(sp.second);
-                    bool connected = false;
+                    bool connected_or_dialing = false;
                     {
                         std::lock_guard<std::mutex> lk(peers_mu_);
-                        for (const auto& kv : peers_) {
-                            if (kv.second->info.endpoint == ep && kv.second->alive.load()) {
-                                connected = true;
-                                break;
+                        if (connecting_endpoints_.count(ep) > 0) {
+                            connected_or_dialing = true;
+                        } else {
+                            for (const auto& kv : peers_) {
+                                if (kv.second->info.endpoint == ep && kv.second->alive.load()) {
+                                    connected_or_dialing = true;
+                                    break;
+                                }
                             }
                         }
                     }
-                    if (!connected) {
-                        connect_peer(sp.first, sp.second);
+                    if (!connected_or_dialing) {
+                        connect_peer_async(sp.first, sp.second);
                     }
                 }
             }
@@ -313,7 +406,7 @@ void QuickPayNode::accept_loop() {
                 if (alive_cnt < 4) {
                     for (const auto& ep : known_peers_) {
                         if (known_to_try.size() >= 4) break;
-                        bool already = banned_endpoints_.count(ep) > 0;
+                        bool already = banned_endpoints_.count(ep) > 0 || connecting_endpoints_.count(ep) > 0;
                         if (!already) {
                             for (const auto& kv : peers_) {
                                 if (!kv.second->alive.load()) continue;
@@ -335,13 +428,18 @@ void QuickPayNode::accept_loop() {
             for (const auto& ep : known_to_try) {
                 auto colon = ep.rfind(':');
                 if (colon == std::string::npos || colon == 0 || colon + 1 >= ep.size()) continue;
+                std::string host = ep.substr(0, colon);
+                if (!is_routable_peer_host(host, config_.network)) continue;
                 try {
                     int p = std::stoi(ep.substr(colon + 1));
                     if (p > 0 && p <= 65535) {
-                        connect_peer(ep.substr(0, colon), static_cast<uint16_t>(p));
+                        connect_peer_async(host, static_cast<uint16_t>(p));
                     }
                 } catch (...) {}
             }
+        }
+        if (std::chrono::duration_cast<std::chrono::seconds>(now - last_sync_check).count() >= 2) {
+            last_sync_check = now;
             uint64_t local_h = 0;
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
@@ -356,7 +454,7 @@ void QuickPayNode::accept_loop() {
                     if (local_h < p->info.height) {
                         std::lock_guard<std::mutex> slk(p->sync_mu);
                         if ((!p->sync_queue.empty() || !p->inflight_blocks.empty()) &&
-                            (now - p->last_sync_activity >= std::chrono::seconds(15))) {
+                            (now - p->last_sync_activity >= std::chrono::seconds(5))) {
                             p->sync_queue.clear();
                             p->inflight_blocks.clear();
                             p->last_sync_activity = now;
@@ -375,12 +473,25 @@ void QuickPayNode::accept_loop() {
         TcpStream client = p2p_listener_.accept_one(150);
         if (!client.is_open()) continue;
 
-        bool full = false;
+        std::string rip = client.remote_ip();
+        bool reject_inbound = false;
         {
             std::lock_guard<std::mutex> lk(peers_mu_);
-            full = peers_.size() >= config_.max_peers;
+            if (peers_.size() >= config_.max_peers) {
+                reject_inbound = true;
+            } else if (!rip.empty() && banned_ips_.count(rip) > 0) {
+                reject_inbound = true;
+            } else if (!rip.empty() && rip != "127.0.0.1" && rip != "::1") {
+                size_t same_ip = 0;
+                for (const auto& kv : peers_) {
+                    if (kv.second->alive.load() && kv.second->info.inbound && kv.second->info.remote_ip == rip) {
+                        ++same_ip;
+                    }
+                }
+                if (same_ip >= 4) reject_inbound = true;
+            }
         }
-        if (full) {
+        if (reject_inbound) {
             client.close();
             continue;
         }
@@ -415,6 +526,67 @@ void QuickPayNode::mining_loop() {
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
     }
+}
+
+void QuickPayNode::connect_peer_async(const std::string& host, uint16_t port) {
+    if (!running_.load()) return;
+    std::string endpoint = host + ":" + std::to_string(port);
+    {
+        std::lock_guard<std::mutex> lk(peers_mu_);
+        if (!running_.load()) return;
+        if (banned_endpoints_.count(endpoint)) return;
+        if (peers_.size() >= config_.max_peers) return;
+        for (const auto& kv : peers_) {
+            if (kv.second->info.endpoint == endpoint && kv.second->alive.load()) {
+                return;
+            }
+        }
+        if (!connecting_endpoints_.insert(endpoint).second) {
+            return;
+        }
+        active_dials_.fetch_add(1);
+    }
+
+    std::thread([this, host, port, endpoint]() {
+        struct DialGuard {
+            QuickPayNode* self;
+            std::string ep;
+            ~DialGuard() {
+                {
+                    std::lock_guard<std::mutex> lk(self->peers_mu_);
+                    self->connecting_endpoints_.erase(ep);
+                }
+                self->active_dials_.fetch_sub(1);
+            }
+        } guard{this, endpoint};
+
+        if (!running_.load()) return;
+        TcpStream s;
+        try {
+            s = TcpStream::connect(host, port, 1500);
+        } catch (...) {
+            return;
+        }
+        if (!running_.load() || !s.is_open()) {
+            s.close();
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(peers_mu_);
+            if (!running_.load() || banned_endpoints_.count(endpoint) || peers_.size() >= config_.max_peers) {
+                s.close();
+                return;
+            }
+            for (const auto& kv : peers_) {
+                if (kv.second->info.endpoint == endpoint && kv.second->alive.load()) {
+                    s.close();
+                    return;
+                }
+            }
+        }
+        s.set_timeout_ms(60000);
+        attach_peer(std::move(s), endpoint, false);
+    }).detach();
 }
 
 bool QuickPayNode::connect_peer(const std::string& host, uint16_t port) {
@@ -492,7 +664,12 @@ void QuickPayNode::penalize_peer(const std::shared_ptr<PeerConn>& peer, int poin
         peer->stream.close();
         std::lock_guard<std::mutex> lk(peers_mu_);
         if (!peer->info.inbound) {
-            banned_endpoints_.insert(peer->info.endpoint);
+            if (banned_endpoints_.size() < 1024) banned_endpoints_.insert(peer->info.endpoint);
+        } else if (!peer->info.remote_ip.empty() &&
+                   peer->info.remote_ip != "127.0.0.1" &&
+                   peer->info.remote_ip != "::1" &&
+                   banned_ips_.size() < 1024) {
+            banned_ips_.insert(peer->info.remote_ip);
         }
     }
 }
@@ -520,6 +697,11 @@ void QuickPayNode::peer_read_loop(std::shared_ptr<PeerConn> peer) {
 
 bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, const P2PMessage& msg) {
     try {
+        if (msg.command != "VERSION" && msg.command != "VERACK" && !peer->info.handshake_ok) {
+            rejected_msgs_.fetch_add(1);
+            penalize_peer(peer, 50, "Pre-handshake P2P message");
+            return false;
+        }
         if (msg.command == "VERSION") {
             JsonValue v = JsonValue::parse(msg.payload);
             const auto& obj = v.as_object();
@@ -557,12 +739,18 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
             }
             std::string adv_ep;
             if (!peer->info.inbound && !peer->info.endpoint.empty()) {
-                adv_ep = peer->info.endpoint;
-                record_known_peer(adv_ep);
+                std::string ep_host = extract_host_from_endpoint(peer->info.endpoint);
+                if (is_routable_peer_host(ep_host, config_.network)) {
+                    adv_ep = peer->info.endpoint;
+                    record_known_peer(adv_ep);
+                }
             } else if (peer->info.inbound && peer->info.listen_port > 0 && !peer->info.remote_ip.empty()) {
-                adv_ep = peer->info.remote_ip + ":" + std::to_string(peer->info.listen_port);
-                peer->info.endpoint = adv_ep;
-                record_known_peer(adv_ep);
+                std::string full_ep = peer->info.remote_ip + ":" + std::to_string(peer->info.listen_port);
+                peer->info.endpoint = full_ep;
+                if (is_routable_peer_host(peer->info.remote_ip, config_.network)) {
+                    adv_ep = full_ep;
+                    record_known_peer(adv_ep);
+                }
             }
             peer->info.handshake_ok = true;
             emit_log("P2P", "Handshake OK peer=" + std::to_string(peer->info.id) +
@@ -591,14 +779,6 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
                 }
             }
 
-            auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            peer->last_ping_nonce = peer->info.id * 1000003ULL + static_cast<uint64_t>(now_us & 0xFFFF);
-            peer->last_ping_sent_us = now_us;
-            JsonObject ping_obj;
-            ping_obj["nonce"] = JsonValue(peer->last_ping_nonce);
-            send_to_peer(peer, P2PMessage{"PING", JsonValue(std::move(ping_obj)).dump_canonical()});
-
             uint64_t local_h = 0;
             std::string local_tip;
             {
@@ -606,19 +786,59 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
                 local_h = chain_.height();
                 if (!chain_.empty()) local_tip = chain_.tip().header.block_hash;
             }
+
+            auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            peer->last_ping_nonce = peer->info.id * 1000003ULL + static_cast<uint64_t>(now_us & 0xFFFF);
+            peer->last_ping_sent_us = now_us;
+            JsonObject ping_obj;
+            ping_obj["nonce"] = JsonValue(peer->last_ping_nonce);
+            ping_obj["height"] = JsonValue(local_h);
+            ping_obj["tip_hash"] = JsonValue(local_tip);
+            send_to_peer(peer, P2PMessage{"PING", JsonValue(std::move(ping_obj)).dump_canonical()});
+
             if (peer_h > local_h) {
                 request_blocks_from_peer(peer, local_h);
-            } else if (peer_h == local_h && peer_h > 0 && peer_tip != local_tip && !peer_tip.empty()) {
-                bool need_tip = false;
-                {
-                    std::lock_guard<std::mutex> lk(state_mu_);
-                    need_tip = !chain_.has_block(peer_tip);
+            } else {
+                if (peer_h == local_h && peer_h > 0 && peer_tip != local_tip && !peer_tip.empty()) {
+                    bool need_tip = false;
+                    {
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        need_tip = !chain_.has_block(peer_tip);
+                    }
+                    if (need_tip) {
+                        JsonObject req;
+                        req["id"] = JsonValue(peer_tip);
+                        req["type"] = JsonValue(std::string("block"));
+                        send_to_peer(peer, P2PMessage{"GETDATA", JsonValue(std::move(req)).dump_canonical()});
+                    }
                 }
-                if (need_tip) {
-                    JsonObject req;
-                    req["id"] = JsonValue(peer_tip);
-                    req["type"] = JsonValue(std::string("block"));
-                    send_to_peer(peer, P2PMessage{"GETDATA", JsonValue(std::move(req)).dump_canonical()});
+                if (config_.enable_relay) {
+                    send_to_peer(peer, P2PMessage{"MEMPOOL", "{}"});
+                }
+            }
+            return true;
+        }
+
+        if (msg.command == "MEMPOOL") {
+            if (!config_.enable_relay) return true;
+            std::vector<std::string> mempool_ids;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                mempool_ids = mempool_.tx_ids();
+            }
+            if (!mempool_ids.empty()) {
+                constexpr size_t TX_BATCH_SIZE = 64;
+                for (size_t offset = 0; offset < mempool_ids.size(); offset += TX_BATCH_SIZE) {
+                    JsonArray ids_arr;
+                    size_t end = std::min(offset + TX_BATCH_SIZE, mempool_ids.size());
+                    for (size_t i = offset; i < end; ++i) {
+                        ids_arr.emplace_back(mempool_ids[i]);
+                    }
+                    JsonObject inv_obj;
+                    inv_obj["type"] = JsonValue(std::string("tx"));
+                    inv_obj["ids"] = JsonValue(std::move(ids_arr));
+                    send_to_peer(peer, P2PMessage{"BATCHINV", JsonValue(std::move(inv_obj)).dump_canonical()});
                 }
             }
             return true;
@@ -631,17 +851,85 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
 
         if (msg.command == "PING") {
             JsonValue v = JsonValue::parse(msg.payload);
-            send_to_peer(peer, P2PMessage{"PONG", v.dump_canonical()});
+            const auto& obj = v.as_object();
+            auto it_h = obj.find("height");
+            if (it_h != obj.end()) {
+                if (!it_h->second.is_int() || it_h->second.as_int() < 0) {
+                    penalize_peer(peer, 50, "Invalid height in PING");
+                    return peer->alive.load();
+                }
+                uint64_t ph = static_cast<uint64_t>(it_h->second.as_int());
+                peer->info.height = std::max(peer->info.height, ph);
+            }
+            auto it_tip = obj.find("tip_hash");
+            if (it_tip != obj.end() && !it_tip->second.as_string().empty()) {
+                peer->info.tip_hash = it_tip->second.as_string();
+            }
+
+            uint64_t local_h = 0;
+            std::string local_tip;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                local_h = chain_.height();
+                if (!chain_.empty()) local_tip = chain_.tip().header.block_hash;
+            }
+            JsonObject pong_obj;
+            auto it_n = obj.find("nonce");
+            if (it_n != obj.end()) pong_obj["nonce"] = it_n->second;
+            pong_obj["height"] = JsonValue(local_h);
+            pong_obj["tip_hash"] = JsonValue(local_tip);
+            send_to_peer(peer, P2PMessage{"PONG", JsonValue(std::move(pong_obj)).dump_canonical()});
+
+            if (peer->info.height > local_h) {
+                bool idle = false;
+                {
+                    std::lock_guard<std::mutex> lk(peer->sync_mu);
+                    idle = peer->sync_queue.empty() && peer->inflight_blocks.empty();
+                }
+                if (idle) {
+                    request_blocks_from_peer(peer, local_h > 0 ? local_h - 1 : 0);
+                }
+            }
             return true;
         }
 
         if (msg.command == "PONG") {
             JsonValue v = JsonValue::parse(msg.payload);
-            uint64_t nonce = static_cast<uint64_t>(v.as_object().at("nonce").as_int());
+            const auto& obj = v.as_object();
+            uint64_t nonce = static_cast<uint64_t>(obj.at("nonce").as_int());
             if (nonce == peer->last_ping_nonce && peer->last_ping_sent_us > 0) {
                 auto now_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     std::chrono::steady_clock::now().time_since_epoch()).count();
                 peer->info.ping_ms = std::max<int64_t>(0, (now_us - peer->last_ping_sent_us) / 1000);
+            }
+            auto it_h = obj.find("height");
+            if (it_h != obj.end()) {
+                if (!it_h->second.is_int() || it_h->second.as_int() < 0) {
+                    penalize_peer(peer, 50, "Invalid height in PONG");
+                    return peer->alive.load();
+                }
+                uint64_t ph = static_cast<uint64_t>(it_h->second.as_int());
+                peer->info.height = std::max(peer->info.height, ph);
+            }
+            auto it_tip = obj.find("tip_hash");
+            if (it_tip != obj.end() && !it_tip->second.as_string().empty()) {
+                peer->info.tip_hash = it_tip->second.as_string();
+            }
+
+            uint64_t local_h = 0;
+            {
+                std::lock_guard<std::mutex> lk(state_mu_);
+                local_h = chain_.height();
+            }
+            if (peer->info.height > local_h) {
+                bool idle = false;
+                {
+                    std::lock_guard<std::mutex> lk(peer->sync_mu);
+                    idle = peer->sync_queue.empty() && peer->inflight_blocks.empty();
+                }
+                if (idle) {
+                    request_blocks_from_peer(peer, local_h > 0 ? local_h - 1 : 0);
+                }
             }
             return true;
         }
@@ -680,6 +968,12 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
             const auto& obj = v.as_object();
             std::string kind = obj.at("type").as_string();
             const auto& ids = obj.at("ids").as_array();
+            constexpr size_t MAX_BATCHINV_IDS = 512;
+            if (ids.size() > MAX_BATCHINV_IDS) {
+                rejected_msgs_.fetch_add(1);
+                penalize_peer(peer, 50, "Oversized BATCHINV");
+                return peer->alive.load();
+            }
             std::vector<std::string> needed;
             {
                 std::lock_guard<std::mutex> lk(state_mu_);
@@ -820,10 +1114,11 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
                 if (!parent_missing) missing_parent.clear();
             }
             bool need_more_batches = false;
+            bool was_inflight = false;
             {
                 std::lock_guard<std::mutex> lk(peer->sync_mu);
                 if (!arrived_hash.empty()) {
-                    peer->inflight_blocks.erase(arrived_hash);
+                    was_inflight = peer->inflight_blocks.erase(arrived_hash) > 0;
                 }
                 peer->last_sync_activity = std::chrono::steady_clock::now();
                 bool in_batch_sync = !peer->sync_queue.empty() || !peer->inflight_blocks.empty();
@@ -844,6 +1139,8 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
                 }
                 if (local_h < peer->info.height) {
                     request_blocks_from_peer(peer, local_h);
+                } else if (was_inflight && config_.enable_relay) {
+                    send_to_peer(peer, P2PMessage{"MEMPOOL", "{}"});
                 }
             }
             return peer->alive.load();
@@ -866,14 +1163,20 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
                         : (!kv.second->info.remote_ip.empty() && kv.second->info.listen_port > 0
                                ? kv.second->info.remote_ip + ":" + std::to_string(kv.second->info.listen_port)
                                : std::string());
-                    if (!ep.empty() && ep != req_ep && seen_eps.insert(ep).second) {
+                    std::string ep_host = extract_host_from_endpoint(ep);
+                    if (!ep.empty() && ep != req_ep &&
+                        is_routable_peer_host(ep_host, config_.network) &&
+                        seen_eps.insert(ep).second) {
                         arr.emplace_back(ep);
                         if (arr.size() >= 32) break;
                     }
                 }
                 for (const auto& ep : known_peers_) {
                     if (arr.size() >= 32) break;
-                    if (!ep.empty() && ep != req_ep && seen_eps.insert(ep).second) {
+                    std::string ep_host = extract_host_from_endpoint(ep);
+                    if (!ep.empty() && ep != req_ep &&
+                        is_routable_peer_host(ep_host, config_.network) &&
+                        seen_eps.insert(ep).second) {
                         arr.emplace_back(ep);
                     }
                 }
@@ -901,11 +1204,15 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
                 }
                 if (port_num <= 0 || port_num > 65535) continue;
                 uint16_t port = static_cast<uint16_t>(port_num);
+                if (!is_routable_peer_host(host, config_.network)) {
+                    continue;
+                }
                 if (port == bound_p2p_port_.load() && (host == "127.0.0.1" || host == "localhost" || host == config_.listen_addr)) {
                     continue;
                 }
                 record_known_peer(ep);
-                if (attempted < 8 && connect_peer(host, port)) {
+                if (attempted < 8) {
+                    connect_peer_async(host, port);
                     ++attempted;
                 }
             }
@@ -923,6 +1230,13 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
 }
 
 void QuickPayNode::ping_peers() {
+    uint64_t local_h = 0;
+    std::string local_tip;
+    {
+        std::lock_guard<std::mutex> lk(state_mu_);
+        local_h = chain_.height();
+        if (!chain_.empty()) local_tip = chain_.tip().header.block_hash;
+    }
     std::vector<std::shared_ptr<PeerConn>> snapshot;
     {
         std::lock_guard<std::mutex> lk(peers_mu_);
@@ -937,6 +1251,8 @@ void QuickPayNode::ping_peers() {
         p->last_ping_sent_us = now_us;
         JsonObject ping_obj;
         ping_obj["nonce"] = JsonValue(p->last_ping_nonce);
+        ping_obj["height"] = JsonValue(local_h);
+        ping_obj["tip_hash"] = JsonValue(local_tip);
         send_to_peer(p, P2PMessage{"PING", JsonValue(std::move(ping_obj)).dump_canonical()});
     }
 }
@@ -1000,7 +1316,7 @@ void QuickPayNode::request_blocks_from_peer(const std::shared_ptr<PeerConn>& pee
 }
 
 void QuickPayNode::pump_peer_sync(const std::shared_ptr<PeerConn>& peer) {
-    constexpr size_t MAX_PIPELINE = 64;
+    constexpr size_t MAX_PIPELINE = 128;
     std::vector<std::string> to_request;
     {
         std::lock_guard<std::mutex> lk(peer->sync_mu);
@@ -1096,11 +1412,16 @@ ValidationResult QuickPayNode::submit_wire_block_internal(const std::string& wir
             emit_log("REORG", "Chain reorganization complete; requeued=" +
                               std::to_string(res.disconnected_txs.size()) + " txs");
         }
-        emit_log("CHAIN", "UpdateTip: new best=" + new_hash +
-                          " height=" + std::to_string(new_height) +
-                          " method=" + method_str +
-                          " tx=" + std::to_string(tx_cnt) +
-                          " mempool=" + std::to_string(mp_size));
+        uint64_t sync_local = 0;
+        uint64_t sync_peer = 0;
+        bool syncing_now = is_syncing(&sync_local, &sync_peer);
+        if (!syncing_now || (new_height % 100 == 0) || (new_height + 5 >= sync_peer)) {
+            emit_log("CHAIN", "UpdateTip: new best=" + new_hash +
+                              " height=" + std::to_string(new_height) +
+                              " method=" + method_str +
+                              " tx=" + std::to_string(tx_cnt) +
+                              " mempool=" + std::to_string(mp_size));
+        }
         if (source_peer_id == 0 && !res.reorg_occurred) {
             broadcast_block(wire_bytes, 0);
         } else {
@@ -1406,6 +1727,58 @@ std::vector<AddressTxRecord> QuickPayNode::get_address_txs(const std::string& qk
         }
     }
     return out;
+}
+
+std::vector<uint32_t> QuickPayNode::used_pq_leaves_for_address(const std::string& qkh_addr) const {
+    auto extract_leaf = [](const std::string& sig_hex) -> int64_t {
+        if (sig_hex.size() < QuantumHashSignatureScheme::SIG_HEX_LEN) return -1;
+        try {
+            std::vector<uint8_t> raw = hex_to_bytes(sig_hex.substr(0, 8));
+            if (raw.size() != 4) return -1;
+            uint32_t leaf = static_cast<uint32_t>(raw[0]) |
+                            (static_cast<uint32_t>(raw[1]) << 8) |
+                            (static_cast<uint32_t>(raw[2]) << 16) |
+                            (static_cast<uint32_t>(raw[3]) << 24);
+            if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) return -1;
+            return static_cast<int64_t>(leaf);
+        } catch (...) {
+            return -1;
+        }
+    };
+
+    std::set<uint32_t> leaves;
+    auto collect_tx = [&](const P2PTxQKH& tx) {
+        if (tx.from == qkh_addr && is_pq_pubkey_hex(tx.pubkey)) {
+            int64_t l = extract_leaf(tx.sig);
+            if (l >= 0) leaves.insert(static_cast<uint32_t>(l));
+        }
+        if (tx.to == qkh_addr && tx.is_qr_mutual()) {
+            size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
+                ? QuantumHashSignatureScheme::SIG_HEX_LEN
+                : 128;
+            if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
+                std::string b_pub = tx.sig.substr(a_sig_len, 66);
+                if (is_pq_pubkey_hex(b_pub)) {
+                    int64_t l = extract_leaf(tx.sig.substr(a_sig_len + 66));
+                    if (l >= 0) leaves.insert(static_cast<uint32_t>(l));
+                }
+            }
+        }
+    };
+
+    std::lock_guard<std::mutex> lk(state_mu_);
+    for (const auto& id : mempool_.tx_ids()) {
+        auto mp = mempool_.get(id);
+        if (mp.has_value()) collect_tx(*mp);
+    }
+    for (const auto& b : chain_.blocks()) {
+        for (const auto& tx : b.p2p_txs) {
+            if (tx.from == qkh_addr || tx.to == qkh_addr) {
+                collect_tx(tx);
+            }
+        }
+    }
+    return std::vector<uint32_t>(leaves.begin(), leaves.end());
 }
 
 std::pair<Decimal, Decimal> QuickPayNode::estimate_fee(int target_blocks, size_t tx_weight) const {

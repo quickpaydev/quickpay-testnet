@@ -351,10 +351,15 @@ P2PTxQKH P2PTxQKH::from_qr_payload(const std::string& qr_payload) {
     return tx;
 }
 
-void P2PTxQKH::sign(const std::vector<uint8_t>& private_key, const ISignatureScheme& scheme) {
+void P2PTxQKH::sign(const std::vector<uint8_t>& private_key,
+                    const ISignatureScheme& scheme,
+                    int64_t sender_leaf_idx) {
     if (is_pq_pubkey_hex(pubkey)) {
+        uint32_t leaf = (sender_leaf_idx >= 0)
+            ? static_cast<uint32_t>(sender_leaf_idx)
+            : static_cast<uint32_t>(nonce);
         sig = quantum_signature_scheme().sign_with_leaf(
-            private_key, signing_payload_bytes(), static_cast<uint32_t>(nonce));
+            private_key, signing_payload_bytes(), leaf);
         return;
     }
     sig = scheme.sign(private_key, signing_payload_bytes());
@@ -362,7 +367,8 @@ void P2PTxQKH::sign(const std::vector<uint8_t>& private_key, const ISignatureSch
 
 void P2PTxQKH::counter_sign_recipient(const std::vector<uint8_t>& recipient_privkey,
                                       const std::string& recipient_pubkey_hex,
-                                      const ISignatureScheme& scheme) {
+                                      const ISignatureScheme& scheme,
+                                      int64_t recipient_leaf_idx) {
     if (!is_qr_mutual()) {
         throw std::invalid_argument("Transaction is not a 2-party QR mutual payment");
     }
@@ -373,7 +379,7 @@ void P2PTxQKH::counter_sign_recipient(const std::vector<uint8_t>& recipient_priv
         throw std::invalid_argument("Payer signature in QR is invalid");
     }
     try {
-        if (derive_qkh_address(hex_to_bytes(recipient_pubkey_hex)) != to) {
+        if (!pubkey_matches_qkh_address(hex_to_bytes(recipient_pubkey_hex), to)) {
             throw std::invalid_argument("Recipient pubkey does not match transaction 'to' address");
         }
     } catch (const std::invalid_argument&) {
@@ -384,7 +390,9 @@ void P2PTxQKH::counter_sign_recipient(const std::vector<uint8_t>& recipient_priv
     std::string a_tx_id = tx_id();
     std::vector<uint8_t> msg(a_tx_id.begin(), a_tx_id.end());
     std::string b_sig = is_pq_pubkey_hex(recipient_pubkey_hex)
-        ? quantum_signature_scheme().sign(recipient_privkey, msg)
+        ? (recipient_leaf_idx >= 0
+               ? quantum_signature_scheme().sign_with_leaf(recipient_privkey, msg, static_cast<uint32_t>(recipient_leaf_idx))
+               : quantum_signature_scheme().sign(recipient_privkey, msg))
         : scheme.sign(recipient_privkey, msg);
     sig = sig + recipient_pubkey_hex + b_sig;
 }
@@ -434,7 +442,7 @@ bool P2PTxQKH::verify_signature(const ISignatureScheme& scheme) const {
     std::string b_pub = rest.substr(0, b_pub_len);
     std::string b_sig = rest.substr(b_pub_len);
     try {
-        if (derive_qkh_address(hex_to_bytes(b_pub)) != to) {
+        if (!pubkey_matches_qkh_address(hex_to_bytes(b_pub), to)) {
             return false;
         }
     } catch (...) {

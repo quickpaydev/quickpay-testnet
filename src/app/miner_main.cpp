@@ -65,9 +65,10 @@ static int run_benchmark(IMinerBackend& backend, uint64_t batch_size, int rounds
 
 int main(int argc, char* argv[]) {
     std::string rpc_host = "127.0.0.1";
-    uint16_t rpc_port = 38401;
+    NetworkParams net = get_network_params(NetworkType::Regtest);
+    uint16_t rpc_port = net.default_rpc_port;
     std::string rpc_token;
-    std::string miner_qkh = derive_qkh_address(std::vector<uint8_t>(33, 0x02));
+    std::string miner_qkh;
     int blocks_to_mine = 0;
     bool force_gpu = false;
     bool force_cpu = false;
@@ -76,8 +77,10 @@ int main(int argc, char* argv[]) {
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "--network" && i + 1 < argc) rpc_port = parse_network_name(argv[++i]).default_rpc_port;
-        else if (arg == "--rpc-host" && i + 1 < argc) rpc_host = argv[++i];
+        if (arg == "--network" && i + 1 < argc) {
+            net = parse_network_name(argv[++i]);
+            rpc_port = net.default_rpc_port;
+        } else if (arg == "--rpc-host" && i + 1 < argc) rpc_host = argv[++i];
         else if (arg == "--rpc-port" && i + 1 < argc) rpc_port = static_cast<uint16_t>(std::stoi(argv[++i]));
         else if (arg == "--rpc-token" && i + 1 < argc) rpc_token = argv[++i];
         else if (arg == "--miner" && i + 1 < argc) miner_qkh = argv[++i];
@@ -86,6 +89,9 @@ int main(int argc, char* argv[]) {
         else if (arg == "--gpu") force_gpu = true;
         else if (arg == "--cpu") force_cpu = true;
         else if (arg == "--benchmark") benchmark = true;
+    }
+    if (miner_qkh.empty()) {
+        miner_qkh = derive_qkh_address(std::vector<uint8_t>(33, 0x02), net.address_prefix_byte);
     }
 
     std::signal(SIGINT, on_miner_signal);

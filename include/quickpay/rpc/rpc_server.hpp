@@ -40,6 +40,7 @@ private:
     TcpListener listener_;
     std::atomic<uint16_t> bound_port_{0};
     std::atomic<bool> running_{false};
+    std::atomic<size_t> active_clients_{0};
     std::thread accept_thread_;
 
     void accept_loop();

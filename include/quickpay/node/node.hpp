@@ -160,6 +160,7 @@ public:
     std::optional<P2PTxQKH> get_tx(const std::string& tx_id, int64_t& out_confirmations, bool& out_in_mempool) const;
     std::optional<TxLookupInfo> get_tx_details(const std::string& tx_id) const;
     std::vector<AddressTxRecord> get_address_txs(const std::string& qkh_addr, size_t limit = 100) const;
+    std::vector<uint32_t> used_pq_leaves_for_address(const std::string& qkh_addr) const;
     std::pair<Decimal, Decimal> estimate_fee(int target_blocks, size_t tx_weight = 320) const;
 
 private:
@@ -186,12 +187,17 @@ private:
     Mempool mempool_;
     BlockStore store_;
 
+    void connect_peer_async(const std::string& host, uint16_t port);
+
     mutable std::mutex peers_mu_;
     std::unordered_map<uint64_t, std::shared_ptr<PeerConn>> peers_;
     std::set<std::string> banned_endpoints_;
+    std::set<std::string> banned_ips_;
     std::set<std::string> known_peers_;
+    std::set<std::string> connecting_endpoints_;
     std::vector<std::pair<std::shared_ptr<PeerConn>, std::thread>> peer_threads_;
     std::atomic<uint64_t> next_peer_id_{1};
+    std::atomic<int> active_dials_{0};
 
     TcpListener p2p_listener_;
     std::atomic<uint16_t> bound_p2p_port_{0};
