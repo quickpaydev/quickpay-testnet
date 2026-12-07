@@ -1,53 +1,91 @@
 # QuickPay Chain
 
-QuickPay Chain is a C++20 peer-to-peer payment blockchain built around the **QKH-TLV-3S** hybrid TLV/JSON block format, Double-SHA3-256 (`QP-Hash256`) Proof-of-Work, and **Ed25519-QP** signatures. It adapts bank-style TLV QR payment framing into a two-party mutual-signature barcode protocol (`QPQR1:`) without centralized clearing.
+QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++20 with zero external cryptography dependencies. It implements the **QKH-TLV-3S** hybrid TLV/JSON block format, Double-SHA3-256 (`QP-Hash256`) Proof-of-Work, **ASERT Q16 Clamped Re-Anchoring** difficulty control, **`QP-PQ-SHA3`** stateful WOTS+ Merkle signatures, and a two-party mutual QR payment protocol (**`QPQR-R:`** / Base45 Alphanumeric **`QPQR-R:B`**).
 
-## Protocol Overview
+---
 
-- **Wire format (`QKH-TLV-3S`):** Two 8-digit length-prefixed segments — a 13-tag TLV header (`00`..`63`) followed by a canonical JSON array of `P2PTxQKH` transactions.
-- **Cryptography:** Pure C++20 `Keccak-f[1600]` (`QP-Hash256 = SHA3-256(SHA3-256(x))`) and `Ed25519-QP` (`QP-Ed25519-SHA3`, 33-byte `0x02`-prefixed compressed public keys, 128-hex-char signatures).
-- **Quick Pay Barcode (`QPQR1:`):** Payer signs the transaction payload (`script = "515201"`), and the Recipient scans and counter-signs `a_tx_id` before broadcasting.
-- **Accounting & Monetary Policy:**
-  - 8-decimal fixed-point arithmetic (`1 uQP = 0.00000001 QP`, `ROUND_HALF_UP`).
-  - `100.00000000` QP initial block reward, halving every `1,111,111` blocks (~`222,222,200` QP cap).
-  - Coinbase maturity: `100` blocks (Mainnet), `20` (Testnet), `5` (Regtest).
-- **Consensus & Timing:**
-  - Target block time: `45s` (Mainnet), `10s` (Testnet / Regtest) with per-block ASERT difficulty adjustment.
-  - Timestamp bounds: `> MTP-11` (for height >= 11) and `<= now + 300s`.
-  - Bounded reorg depth (`MAX_REORG_DEPTH = 100`), checkpoints, and per-parent orphan caps (`< 8`).
+## Protocol & Cryptography Highlights
+
+- **Consensus & Wire Framing (`QKH-TLV-3S`):**
+  - Blocks consist of two 8-digit decimal length-prefixed segments: a strict 13-tag TLV header (`00`, `01`, `02`, `03`, `04`, `10`, `11`, `12`, `20`, `21`, `30`, `31`, `63`) and a canonical sorted-key JSON array of `P2PTxQKH` transactions.
+  - `QP-Hash256(x) = SHA3-256(SHA3-256(x))` using pure C++20 FIPS 202 `Keccak-f[1600]`.
+  - Block commitments bind `coinbase_tx_id` (`Leaf 0`) and P2P `tx_id`s (`Leaves 1..n`) into Tag `04` (`merkle_root`) and `QP-Hash256(segment2_json)` into Tag `31`.
+- **Post-Quantum Signatures (`QP-PQ-SHA3`):**
+  - Stateful **WOTS+ (`w = 16`, `67` chains, `15` steps)** combined with a **7-level SHA3-256 Merkle tree** (`128` one-time leaves per `0x03`-prefixed 33-byte root public key; `4744`-hex-char signatures; script `76a91403` for standard spends, `515201` for `QPQR-R:` mutual settlement).
+  - Non-nonce `NextUnusedLeaf` allocation synced against mempool + confirmed `used_pq_leaves`, atomic `.tmp` -> rename `.leaves.json` updates, and strict out-of-bounds rejection (`leaf_idx >= 128` throws `std::out_of_range`).
+  - Legacy `QP-Ed25519-SHA3` (`0x02`) remains verifiable for pre-v5 historical Testnet blocks and rejects trivial small-order encodings (`01 00..00`, `00..00`).
+- **Addresses (`QKH`):**
+  - Derived via `Base58Check(version_byte || RIPEMD-160(d2) || d2[0..3])` where `d2 = BLAKE2s-256(BLAKE2s-256(pubkey_bytes))`.
+  - Version bytes: `0x3a` on **Mainnet** (`Q...`), `0x78` on **Testnet / Regtest** (`q...`). Legacy `Qh...` checksum format is validated for historical Testnet genesis compatibility.
+- **Two-Party Mutual QR-Pay (`QPQR-R:` / `QPQR-R:B`):**
+  - Payer signs TX (`script = "515201"`) to generate a `QPQR-R:` TLV payload (or compact Base45 binary `QPQR-R:B...` barcode encoded in QR Alphanumeric mode for post-quantum sizes).
+  - Recipient verifies Payer's signature, appends recipient public key and counter-signature (`a_sig || rec_pubkey || rec_sig`), and broadcasts to the network.
+- **Monetary Policy & Difficulty Adjustment:**
+  - Strict 8-decimal fixed-point arithmetic (`Decimal`, `1` base unit = `0.00000001`, `ROUND_HALF_UP`).
+  - `100.00000000` initial block subsidy, halving every `1,111,111` blocks (~`222,222,200` supply cap), with minimum fee floor `100` base units per weight unit.
+  - **Protocol v6 ASERT Q16 Clamped Re-Anchoring** with branch-local `anchor1_ts`, clamping cumulative time debt to `[-((max_nib - min_nib) * 4 * half_life), 0]` and resolving forks via 128-bit cumulative work (`Work128`).
+  - **Bounds & Guards:** Block weight limit `DEFAULT_MAX_BLOCK_WEIGHT = 100000`, `timestamp > MTP-11` (`height >= 11`) and `<= now + 300s`, `MAX_REORG_DEPTH = 100`, FIFO-evicted orphan pool (`256` global / `8` per parent), and `MAX_SIDECHAIN_BLOCKS = 512`.
+
+---
+
+## Network Parameters & Protocol Upgrades
+
+| Parameter | Mainnet (`"00"`) | Testnet (`"01"`) | Regtest (`"02"`) |
+|---|---|---|---|
+| Address Prefix Byte | `0x3a` (`Q...`) | `0x78` (`q...`, legacy `Qh...`) | `0x78` (`q...`) |
+| Default Difficulty Floor | `"000"` (`min=3`, `max=11` nibbles) | `"00"` (`min=2`, `max=10` nibbles) | `"0"` (`min=1`, `max=3` nibbles) |
+| Target Block Time / ASERT Half-Life | `45s` / `3600s` | `10s` / `300s` | `10s` / `60s` |
+| Coinbase Maturity | `100` blocks | `20` blocks | `5` blocks |
+| Default P2P / RPC Ports | `18400` / `18401` | `28400` / `28401` | `38400` / `38401` |
+
+| Protocol Version | Testnet Height | Mainnet Height | Feature Name |
+|---|---|---|---|
+| `v1` | `0` | `0` | `QKH-TLV-3S Genesis` |
+| `v2` | `1800` | `0` | `QPQR1-TLV & Ed25519-QP` |
+| `v3` | `7500` | `0` | `P2P Mesh Peer Discovery & Sync Hardening` |
+| `v4` | `9500` | `0` | `QP-PQ-SHA3 Quantum Resistance` |
+| `v5` | `10000` | `0` | `QP-PQ-SHA3 & QPQR-R Quantum-Only Enforcement` |
+| `v6` | `11260` | Native | `ASERT Clamped Re-Anchoring` |
+
+---
 
 ## Repository Layout
 
 ```text
 quickpay-chain/
 ├── CMakeLists.txt
+├── build_cuda.ps1
 ├── deploy/
-│   └── setup_testnet.sh
 ├── docs/
-│   ├── README.md
-│   ├── whitepaper.html
-│   └── QuickPay_Chain_Whitepaper.pdf
+│   ├── README.md                       # Architecture & module specification
+│   ├── WHITEPAPER.md                   # Protocol v6 whitepaper (Markdown)
+│   ├── whitepaper.html                 # Printable HTML whitepaper
+│   ├── QuickPay_Chain_Whitepaper.pdf   # Rendered PDF whitepaper
+│   └── qips/QIP-TEMPLATE.md
 ├── include/quickpay/
-│   ├── chain/        # block, merkle, state, transaction
-│   ├── core/         # address, decimal, json_canonical, network, qr_code
-│   ├── crypto/       # Keccak-f[1600] SHA3-256/512, Ed25519-QP
-│   ├── miner/        # CPU miner engine
-│   ├── net/          # P2P protocol & TCP sockets
-│   ├── node/         # mempool, mining pool, node coordinator
-│   ├── rpc/          # JSON-RPC server & client
-│   ├── storage/      # atomic block store
-│   └── wire/         # QKH-TLV-3S codec
+│   ├── chain/        # block.hpp, merkle.hpp, state.hpp, transaction.hpp
+│   ├── core/         # address.hpp, decimal.hpp, json_canonical.hpp, network.hpp, qr_code.hpp
+│   ├── crypto/       # crypto.hpp (Keccak-f[1600], Ed25519-QP, QP-PQ-SHA3, OS CSPRNG)
+│   ├── miner/        # miner_engine.hpp
+│   ├── net/          # p2p_protocol.hpp, tcp_socket.hpp
+│   ├── node/         # mempool.hpp, mining_pool.hpp, node.hpp
+│   ├── rpc/          # rpc_server.hpp
+│   ├── storage/      # block_store.hpp (QKPK packed storage)
+│   └── wire/         # tlv_wire.hpp
 ├── src/
-│   ├── app/          # cli, demo, miner, node, wallet, qt_main
+│   ├── app/          # node_main, wallet_main, cli_main, miner_main, demo_main, qt_main
+│   ├── miner/        # CPU miner + cuda_miner_kernel.cu
 │   └── ...
 └── tests/
     ├── unit/test_quickpay.cpp
     └── integration/test_node_network.cpp
 ```
 
+---
+
 ## Build & Test
 
-Requires a C++20 compiler and CMake >= 3.20 (plus Qt 6 Widgets if building `quickpay_qt`):
+Requires a **C++20** compiler and **CMake >= 3.20** (plus **Qt 6 Widgets** to build `quickpay_qt`):
 
 ```powershell
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -55,14 +93,25 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-To build the Qt desktop wallet (`quickpay_qt`) with Qt 6 MinGW on Windows:
+To build the Qt 6 Desktop Wallet on Windows (MinGW):
 
 ```powershell
 cmake -S . -B build_qt -G Ninja -DCMAKE_PREFIX_PATH="C:/Qt/6.11.1/mingw_64" -DCMAKE_CXX_COMPILER="C:/Qt/Tools/mingw1310_64/bin/g++.exe" -DCMAKE_BUILD_TYPE=Release
 cmake --build build_qt --target quickpay_qt
 ```
 
+---
+
+## CLI & JSON-RPC Usage
+
+- **`quickpay_node`**: Starts full node with P2P, mempool, optional mining pool (`--mining-port`), JSON-RPC (`--rpc-token` or `QUICKPAY_RPC_TOKEN`), and full startup block verification (`--verify-blocks`). Non-seed outbound peer connections validate resolved IPs against private/loopback ranges (`require_public_ip`) on non-Regtest networks.
+- **`quickpay_wallet`**: Supports `--wallet`, `--passphrase` / `QUICKPAY_WALLET_PASSPHRASE` (Qt-compatible `QP-SHA3-512-100K` encryption with `0600` POSIX permissions), `--rpc-token` / `QUICKPAY_RPC_TOKEN`, `encrypt`, `new-address`, `import-key`, `list-addresses [--live]`, `export-key`, `balance`, `send`, `sign-tx`, `qr-create`, `qr-read`, and `qr-accept` (`QPQR1:` & `QPQR-R:`).
+- **JSON-RPC Methods:** `getblockchaininfo`, `getblock`, `getblocktemplate`, `submitblock`, `sendrawtransaction`, `getbalance` (exposes both `nonce` and `pending_nonce`), `gettx`, `getaddresstxs` (exposes `pending_nonce` and `used_pq_leaves`), `searchaddressbypubkey`, `getnetworkinfo`, `estimatefee`, `getmempoolinfo`, `getpeerinfo`, `pool_get_work`, and `pool_submit_share`.
+
+---
+
 ## Documentation
 
-- Whitepaper: [docs/QuickPay_Chain_Whitepaper.pdf](docs/QuickPay_Chain_Whitepaper.pdf) ([HTML source](docs/whitepaper.html))
-- Architecture notes: [docs/README.md](docs/README.md)
+- **Whitepaper (Markdown):** [docs/WHITEPAPER.md](docs/WHITEPAPER.md)
+- **Whitepaper (PDF):** [docs/QuickPay_Chain_Whitepaper.pdf](docs/QuickPay_Chain_Whitepaper.pdf) ([HTML source](docs/whitepaper.html))
+- **Architecture Notes:** [docs/README.md](docs/README.md)
