@@ -32,6 +32,8 @@ std::string bytes_to_hex(const Digest32& digest);
 
 std::vector<uint8_t> hex_to_bytes(const std::string& hex);
 
+std::vector<uint8_t> crypto_random_bytes(size_t count);
+
 bool is_valid_hex64_lower(const std::string& s);
 
 bool is_valid_hex(const std::string& s);

@@ -148,12 +148,37 @@ void RpcServer::start() {
     accept_thread_ = std::thread(&RpcServer::accept_loop, this);
 }
 
+void RpcServer::reap_finished_workers_unlocked() {
+    auto it = workers_.begin();
+    while (it != workers_.end()) {
+        if ((*it)->done.load()) {
+            if ((*it)->thread.joinable()) {
+                (*it)->thread.join();
+            }
+            it = workers_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void RpcServer::stop() {
     if (!running_.exchange(false)) return;
     listener_.close();
     if (accept_thread_.joinable()) accept_thread_.join();
-    for (int i = 0; i < 50 && active_clients_.load() > 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    std::vector<std::shared_ptr<Worker>> to_join;
+    {
+        std::lock_guard<std::mutex> lk(workers_mu_);
+        to_join.swap(workers_);
+    }
+    for (auto& w : to_join) {
+        TcpStream::abort_shared_handle(w->abort_handle);
+    }
+    for (auto& w : to_join) {
+        if (w->thread.joinable()) {
+            w->thread.join();
+        }
     }
 }
 
@@ -166,18 +191,33 @@ void RpcServer::accept_loop() {
             continue;
         }
         client.set_timeout_ms(3000);
-        active_clients_.fetch_add(1);
-        std::thread([this, c = std::move(client)]() mutable {
-            struct Guard {
-                std::atomic<size_t>& cnt;
-                ~Guard() { cnt.fetch_sub(1); }
-            } guard{active_clients_};
-            if (running_.load()) {
-                handle_http_client(std::move(c));
-            } else {
-                c.close();
+        auto worker = std::make_shared<Worker>();
+        worker->abort_handle = client.share_abort_handle();
+        {
+            std::lock_guard<std::mutex> lk(workers_mu_);
+            reap_finished_workers_unlocked();
+            if (!running_.load()) {
+                client.close();
+                continue;
             }
-        }).detach();
+            active_clients_.fetch_add(1);
+            worker->thread = std::thread([this, worker, c = std::move(client)]() mutable {
+                struct Guard {
+                    RpcServer& srv;
+                    std::shared_ptr<Worker> w;
+                    ~Guard() {
+                        srv.active_clients_.fetch_sub(1);
+                        w->done.store(true);
+                    }
+                } guard{*this, worker};
+                if (running_.load()) {
+                    handle_http_client(std::move(c));
+                } else {
+                    c.close();
+                }
+            });
+            workers_.push_back(worker);
+        }
     }
 }
 
@@ -393,6 +433,7 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         res["balance"] = JsonValue(node_.balance_of(addr).to_string());
         res["immature_balance"] = JsonValue(node_.immature_balance_of(addr).to_string());
         res["nonce"] = JsonValue(node_.nonce_of(addr));
+        res["pending_nonce"] = JsonValue(node_.nonce_of(addr));
         return make_rpc_ok(id, JsonValue(std::move(res)));
     }
 
@@ -476,6 +517,7 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         res["balance"] = JsonValue(node_.balance_of(addr).to_string());
         res["immature_balance"] = JsonValue(node_.immature_balance_of(addr).to_string());
         res["nonce"] = JsonValue(node_.nonce_of(addr));
+        res["pending_nonce"] = JsonValue(node_.nonce_of(addr));
         JsonArray used_leaves_arr;
         for (uint32_t l : node_.used_pq_leaves_for_address(addr)) {
             used_leaves_arr.emplace_back(static_cast<uint64_t>(l));

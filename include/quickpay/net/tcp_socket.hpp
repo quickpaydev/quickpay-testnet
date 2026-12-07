@@ -1,6 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
+#include <memory>
 #include <string>
 
 namespace quickpay {
@@ -25,6 +27,10 @@ public:
     TcpStream& operator=(TcpStream&& other) noexcept;
 
     bool is_open() const { return sock_ != INVALID_HANDLE_VAL; }
+    uintptr_t native_handle() const { return sock_; }
+    std::shared_ptr<std::atomic<uintptr_t>> share_abort_handle();
+    static void abort_shared_handle(const std::shared_ptr<std::atomic<uintptr_t>>& handle);
+    static void close_handle(uintptr_t handle);
     void close();
 
     std::string remote_ip() const;
@@ -35,11 +41,15 @@ public:
     bool recv_exact(size_t n, std::string& out);
     bool recv_some(size_t max_bytes, std::string& out);
 
-    static TcpStream connect(const std::string& host, uint16_t port, int timeout_ms = 5000);
+    static TcpStream connect(const std::string& host,
+                             uint16_t port,
+                             int timeout_ms = 5000,
+                             bool require_public_ip = false);
 
 private:
     static constexpr uintptr_t INVALID_HANDLE_VAL = static_cast<uintptr_t>(-1);
     uintptr_t sock_ = INVALID_HANDLE_VAL;
+    std::shared_ptr<std::atomic<uintptr_t>> abort_handle_;
 };
 
 class TcpListener {

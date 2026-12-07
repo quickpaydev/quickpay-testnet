@@ -138,8 +138,8 @@ void QuickPayNode::load_from_store() {
             throw std::runtime_error("Corrupt block store: missing block " + h);
         }
         std::string wire = store_.load_block_wire(h);
-        ValidationResult res = (i < fast_cutoff)
-            ? chain_.load_trusted_wire_block(wire)
+        ValidationResult res = (i < fast_cutoff && !config_.verify_all_blocks_on_load)
+            ? chain_.load_trusted_wire_block(wire, h)
             : chain_.submit_wire_block(wire);
         if (!res.valid) {
             throw std::runtime_error("Corrupt block store at " + h + ": " + res.reason);
@@ -280,7 +280,7 @@ void QuickPayNode::start() {
 
     for (const auto& seed : config_.seed_peers) {
         try {
-            connect_peer_async(seed.first, seed.second);
+            connect_peer_async(seed.first, seed.second, true);
         } catch (...) {
 
         }
@@ -392,7 +392,7 @@ void QuickPayNode::accept_loop() {
                         }
                     }
                     if (!connected_or_dialing) {
-                        connect_peer_async(sp.first, sp.second);
+                        connect_peer_async(sp.first, sp.second, true);
                     }
                 }
             }
@@ -446,6 +446,7 @@ void QuickPayNode::accept_loop() {
                 local_h = chain_.height();
             }
             std::vector<std::shared_ptr<PeerConn>> behind_peers;
+            std::vector<std::shared_ptr<PeerConn>> stalled_peers;
             {
                 std::lock_guard<std::mutex> lk(peers_mu_);
                 for (const auto& kv : peers_) {
@@ -458,12 +459,30 @@ void QuickPayNode::accept_loop() {
                             p->sync_queue.clear();
                             p->inflight_blocks.clear();
                             p->last_sync_activity = now;
+                            p->sync_stalls += 1;
+                            if (p->sync_stalls >= 3) {
+                                p->info.height = local_h;
+                                stalled_peers.push_back(p);
+                                continue;
+                            }
+                        } else if (p->sync_queue.empty() && p->inflight_blocks.empty() &&
+                                   (now - p->last_sync_activity >= std::chrono::seconds(6))) {
+                            p->last_sync_activity = now;
+                            p->sync_stalls += 1;
+                            if (p->sync_stalls >= 3) {
+                                p->info.height = local_h;
+                                stalled_peers.push_back(p);
+                                continue;
+                            }
                         }
                         if (p->sync_queue.empty() && p->inflight_blocks.empty()) {
                             behind_peers.push_back(p);
                         }
                     }
                 }
+            }
+            for (const auto& sp : stalled_peers) {
+                penalize_peer(sp, 50, "Peer failed to deliver advertised blocks");
             }
             uint64_t req_from = (local_h > 0) ? (local_h - 1) : 0;
             for (const auto& p : behind_peers) {
@@ -528,7 +547,7 @@ void QuickPayNode::mining_loop() {
     }
 }
 
-void QuickPayNode::connect_peer_async(const std::string& host, uint16_t port) {
+void QuickPayNode::connect_peer_async(const std::string& host, uint16_t port, bool is_seed) {
     if (!running_.load()) return;
     std::string endpoint = host + ":" + std::to_string(port);
     {
@@ -547,7 +566,8 @@ void QuickPayNode::connect_peer_async(const std::string& host, uint16_t port) {
         active_dials_.fetch_add(1);
     }
 
-    std::thread([this, host, port, endpoint]() {
+    const bool require_public_ip = !is_seed && (config_.network != NetworkType::Regtest);
+    std::thread([this, host, port, endpoint, require_public_ip]() {
         struct DialGuard {
             QuickPayNode* self;
             std::string ep;
@@ -563,7 +583,7 @@ void QuickPayNode::connect_peer_async(const std::string& host, uint16_t port) {
         if (!running_.load()) return;
         TcpStream s;
         try {
-            s = TcpStream::connect(host, port, 1500);
+            s = TcpStream::connect(host, port, 1500, require_public_ip);
         } catch (...) {
             return;
         }
@@ -1038,7 +1058,6 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
                         }
                     }
                     if (syncing_from_peer) {
-                        peer->info.height += 1;
                         return true;
                     }
                 }
@@ -1081,9 +1100,16 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
             JsonValue v = JsonValue::parse(msg.payload);
             P2PTxQKH tx = P2PTxQKH::from_json(v);
             MempoolResult res = submit_tx_internal(tx, peer->info.id);
-            if (!res.accepted && res.reason.find("Duplicate") == std::string::npos) {
-                rejected_txs_.fetch_add(1);
-                penalize_peer(peer, 20, res.reason);
+            if (!res.accepted) {
+                const bool benign_race =
+                    res.reason.find("Duplicate") != std::string::npos ||
+                    res.reason.find("Stale transaction nonce") != std::string::npos ||
+                    res.reason.find("Insufficient balance") != std::string::npos ||
+                    res.reason.find("Conflicting pending") != std::string::npos;
+                if (!benign_race) {
+                    rejected_txs_.fetch_add(1);
+                    penalize_peer(peer, 20, res.reason);
+                }
             }
             return peer->alive.load();
         }
@@ -1120,6 +1146,7 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
                 if (!arrived_hash.empty()) {
                     was_inflight = peer->inflight_blocks.erase(arrived_hash) > 0;
                 }
+                peer->sync_stalls = 0;
                 peer->last_sync_activity = std::chrono::steady_clock::now();
                 bool in_batch_sync = !peer->sync_queue.empty() || !peer->inflight_blocks.empty();
                 if (!in_batch_sync &&
@@ -1190,6 +1217,11 @@ bool QuickPayNode::handle_peer_message(const std::shared_ptr<PeerConn>& peer, co
         if (msg.command == "ADDR") {
             JsonValue v = JsonValue::parse(msg.payload);
             const auto& arr = v.as_object().at("peers").as_array();
+            if (arr.size() > 64) {
+                rejected_msgs_.fetch_add(1);
+                penalize_peer(peer, 50, "Oversized ADDR payload");
+                return peer->alive.load();
+            }
             size_t attempted = 0;
             for (const auto& item : arr) {
                 const std::string& ep = item.as_string();
@@ -1310,6 +1342,10 @@ void QuickPayNode::broadcast_block(const std::string& wire_bytes, uint64_t exclu
 }
 
 void QuickPayNode::request_blocks_from_peer(const std::shared_ptr<PeerConn>& peer, uint64_t from_height) {
+    {
+        std::lock_guard<std::mutex> lk(peer->sync_mu);
+        peer->last_sync_activity = std::chrono::steady_clock::now();
+    }
     JsonObject req;
     req["from_height"] = JsonValue(from_height);
     send_to_peer(peer, P2PMessage{"GETBLKS", JsonValue(std::move(req)).dump_canonical()});

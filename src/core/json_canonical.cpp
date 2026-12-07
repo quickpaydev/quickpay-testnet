@@ -116,9 +116,11 @@ class Parser {
 public:
     explicit Parser(const std::string& s) : s_(s) {}
 
+    static constexpr int MAX_JSON_DEPTH = 32;
+
     JsonValue parse_root() {
         skip_ws();
-        JsonValue val = parse_value();
+        JsonValue val = parse_value(0);
         skip_ws();
         if (pos_ != s_.size()) {
             throw std::invalid_argument("Trailing characters after JSON root");
@@ -147,11 +149,14 @@ private:
         return c;
     }
 
-    JsonValue parse_value() {
+    JsonValue parse_value(int depth) {
+        if (depth >= MAX_JSON_DEPTH) {
+            throw std::invalid_argument("JSON nesting exceeds maximum depth (32)");
+        }
         skip_ws();
         char c = peek();
-        if (c == '{') return parse_object();
-        if (c == '[') return parse_array();
+        if (c == '{') return parse_object(depth + 1);
+        if (c == '[') return parse_array(depth + 1);
         if (c == '"') return JsonValue(parse_string());
         if (c == 't') { expect("true"); return JsonValue(true); }
         if (c == 'f') { expect("false"); return JsonValue(false); }
@@ -190,13 +195,30 @@ private:
                     case 't':  out.push_back('\t'); break;
                     case 'u': {
                         unsigned int cp = parse_hex4();
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (get() != '\\' || get() != 'u') {
+                                throw std::invalid_argument("Unpaired high UTF-16 surrogate in JSON string");
+                            }
+                            unsigned int low = parse_hex4();
+                            if (low < 0xDC00 || low > 0xDFFF) {
+                                throw std::invalid_argument("Invalid low UTF-16 surrogate in JSON string");
+                            }
+                            cp = 0x10000U + (((cp - 0xD800U) << 10) | (low - 0xDC00U));
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            throw std::invalid_argument("Unexpected low UTF-16 surrogate in JSON string");
+                        }
                         if (cp < 0x80) {
                             out.push_back(static_cast<char>(cp));
                         } else if (cp < 0x800) {
                             out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
-                        } else {
+                        } else if (cp <= 0xFFFF) {
                             out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+                            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                        } else {
+                            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+                            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
                             out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
                         }
@@ -248,7 +270,7 @@ private:
         }
     }
 
-    JsonValue parse_array() {
+    JsonValue parse_array(int depth) {
         get();
         JsonArray arr;
         skip_ws();
@@ -257,7 +279,7 @@ private:
             return JsonValue(std::move(arr));
         }
         while (true) {
-            arr.push_back(parse_value());
+            arr.push_back(parse_value(depth));
             skip_ws();
             char c = get();
             if (c == ']') break;
@@ -266,7 +288,7 @@ private:
         return JsonValue(std::move(arr));
     }
 
-    JsonValue parse_object() {
+    JsonValue parse_object(int depth) {
         get();
         JsonObject obj;
         skip_ws();
@@ -279,7 +301,7 @@ private:
             std::string key = parse_string();
             skip_ws();
             if (get() != ':') throw std::invalid_argument("Expected ':' after JSON key");
-            JsonValue val = parse_value();
+            JsonValue val = parse_value(depth);
             if (!obj.emplace(std::move(key), std::move(val)).second) {
                 throw std::invalid_argument("Duplicate key in JSON object");
             }

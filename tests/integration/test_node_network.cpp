@@ -558,14 +558,200 @@ static void test_mempool_sync_on_handshake() {
     node_b.stop();
 }
 
+static void test_p2p_dos_and_pool_hardening() {
+    std::vector<uint8_t> sk_alice(32, 0x81);
+    std::vector<uint8_t> pk_alice = derive_pq_public_key(sk_alice);
+    std::string alice = derive_qkh_address(pk_alice);
+    std::vector<uint8_t> sk_bob(32, 0x82);
+    std::string bob = derive_qkh_address(derive_pq_public_key(sk_bob));
+
+    NodeConfig cfg;
+    cfg.network = NetworkType::Regtest;
+    cfg.p2p_port = 0;
+    QuickPayNode node(cfg);
+    node.start();
+    node.create_genesis(alice, Decimal::parse("100.00000000"), 1764835200ULL);
+    node.mine_one_block(alice);
+    for (int i = 0; i < 6; ++i) node.mine_one_block(alice);
+
+    // 1. Oversized ADDR (>64 entries) increments rejected_msgs and penalizes peer
+    {
+        uint64_t prev_rej = node.get_status().rejected_msgs;
+        TcpStream peer = TcpStream::connect("127.0.0.1", node.p2p_port(), 2000);
+        peer.set_timeout_ms(2000);
+        P2PMessage ver;
+        assert(P2PMessage::recv_message(peer, ver));
+        P2PMessage::send_message(peer, P2PMessage{"VERSION", "{\"height\":1,\"listen_port\":2233,\"tip_hash\":\"" + std::string(64, '0') + "\",\"version\":\"02\"}"});
+        JsonArray big_arr;
+        for (int i = 0; i < 70; ++i) big_arr.emplace_back("8.8.8." + std::to_string(i + 1) + ":28400");
+        JsonObject addr_obj;
+        addr_obj["peers"] = JsonValue(std::move(big_arr));
+        P2PMessage::send_message(peer, P2PMessage{"ADDR", JsonValue(std::move(addr_obj)).dump_canonical()});
+        assert(wait_until([&]() { return node.get_status().rejected_msgs > prev_rej; }));
+    }
+
+    // 2. Nonce-0 PQ TX tracked in used_pq_leaves_for_address & stale race over P2P doesn't ban peer
+    P2PTxQKH pq_tx;
+    pq_tx.from = alice;
+    pq_tx.to = bob;
+    pq_tx.amount = Decimal::parse("5.00000000");
+    pq_tx.fee = Decimal::parse("0.01000000");
+    pq_tx.nonce = 0;
+    pq_tx.script = "76a91403";
+    pq_tx.pubkey = bytes_to_hex(pk_alice);
+    pq_tx.sign(sk_alice, default_signature_scheme(), 19);
+    assert(node.submit_tx(pq_tx).accepted);
+    auto mp_leaves = node.used_pq_leaves_for_address(alice);
+    assert(std::find(mp_leaves.begin(), mp_leaves.end(), 19U) != mp_leaves.end());
+    node.mine_one_block(alice);
+    auto conf_leaves = node.used_pq_leaves_for_address(alice);
+    assert(std::find(conf_leaves.begin(), conf_leaves.end(), 19U) != conf_leaves.end());
+
+    // Relaying already-confirmed stale-nonce TX over P2P should not penalize peer
+    {
+        uint64_t prev_rej_tx = node.get_status().rejected_txs;
+        TcpStream peer = TcpStream::connect("127.0.0.1", node.p2p_port(), 2000);
+        peer.set_timeout_ms(2000);
+        P2PMessage ver;
+        assert(P2PMessage::recv_message(peer, ver));
+        P2PMessage::send_message(peer, P2PMessage{"VERSION", "{\"height\":1,\"listen_port\":2234,\"tip_hash\":\"" + std::string(64, '0') + "\",\"version\":\"02\"}"});
+        P2PMessage::send_message(peer, P2PMessage{"TX", pq_tx.canonical_json()});
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        auto peers = node.get_peers();
+        assert(!peers.empty());
+        bool found_zero_score = false;
+        for (const auto& p : peers) {
+            if (p.listen_port == 2234 && p.misbehavior_score == 0) found_zero_score = true;
+        }
+        assert(found_zero_score);
+        assert(node.get_status().rejected_txs == prev_rej_tx + 1); // logged/counted once, not penalized 20/banned
+    }
+
+    // 3. MiningPool caps active_leases_ safely under high work assignment volume
+    PoolConfig pcfg;
+    pcfg.mode = PoolMode::Public;
+    pcfg.pool_qkh = alice;
+    MiningPool pool(node, pcfg);
+    for (int i = 0; i < 2100; ++i) {
+        (void)pool.assign_work(bob);
+    }
+
+    node.stop();
+}
+
+static void test_audit_integration_hardening() {
+    std::vector<uint8_t> sk_alice(32, 0x51);
+    std::vector<uint8_t> sk_bob(32, 0x52);
+    auto pk_alice = derive_pq_public_key(sk_alice);
+    auto pk_bob = derive_pq_public_key(sk_bob);
+    std::string alice = derive_qkh_address(pk_alice, 0x78);
+    std::string bob = derive_qkh_address(pk_bob, 0x78);
+
+    // QP-03: Mempool::add_tx avoids dangling sender_map reference when evicting on capacity
+    QuickPayChain chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
+    chain.create_genesis(alice, Decimal::parse("100.00000000"), "0", 1764835200ULL);
+    for (uint64_t h = 1; h <= 20; ++h) {
+        Block blk = Block::mine("02", "0", h, chain.tip().header.block_hash, 1764835200ULL + h * 10,
+                                alice, Decimal::parse("100.00000000"), "0", {});
+        assert(chain.submit_wire_block(blk.serialize_wire()).valid);
+    }
+
+    Mempool mp_one(1);
+    P2PTxQKH tx0;
+    tx0.from = alice;
+    tx0.to = bob;
+    tx0.amount = Decimal::parse("1.00000000");
+    tx0.fee = Decimal::parse("0.01000000");
+    tx0.nonce = 0;
+    tx0.script = "76a91403";
+    tx0.pubkey = bytes_to_hex(pk_alice);
+    tx0.sign(sk_alice, default_signature_scheme(), 0);
+    assert(mp_one.add_tx(tx0, chain).accepted);
+
+    P2PTxQKH tx1 = tx0;
+    tx1.nonce = 1;
+    tx1.fee = Decimal::parse("0.05000000");
+    tx1.sign(sk_alice, default_signature_scheme(), 1);
+    MempoolResult mr = mp_one.add_tx(tx1, chain);
+    assert(mr.accepted);
+    assert(mp_one.size() == 1);
+    assert(mp_one.contains(mr.tx_id));
+
+    // QP-06, QP-08, QP-13: Clean RPC stop with stalled client, public-IP dial guard, and pending_nonce
+    fs::path dir = fs::temp_directory_path() / "qp_audit_int_test";
+    fs::remove_all(dir);
+    NodeConfig cfg;
+    cfg.network = NetworkType::Regtest;
+    cfg.p2p_port = 0;
+    cfg.data_dir = dir.string();
+    QuickPayNode node(cfg);
+    node.start();
+    node.create_genesis(alice, Decimal::parse("100.00000000"), 1764835200ULL);
+    for (uint64_t h = 1; h <= 20; ++h) {
+        node.mine_one_block(alice);
+    }
+
+    RpcServer rpc(node, "127.0.0.1", 0);
+    rpc.start();
+
+    // QP-13: submit unconfirmed TX and check pending_nonce in getbalance + getaddresstxs
+    JsonObject bp;
+    bp["address"] = JsonValue(alice);
+    JsonValue bal_before = RpcClient::call("127.0.0.1", rpc.port(), "getbalance", bp);
+    assert(bal_before.as_object().at("result").as_object().at("pending_nonce").as_int() == 0);
+
+    assert(node.submit_tx(tx0).accepted);
+    JsonValue bal = RpcClient::call("127.0.0.1", rpc.port(), "getbalance", bp);
+    const auto& bres = bal.as_object().at("result").as_object();
+    assert(bres.at("nonce").as_int() == 1);
+    assert(bres.at("pending_nonce").as_int() == 1);
+
+    JsonValue txs = RpcClient::call("127.0.0.1", rpc.port(), "getaddresstxs", bp);
+    assert(txs.as_object().at("result").as_object().at("pending_nonce").as_int() == 1);
+
+    // QP-08: require_public_ip rejects loopback/localhost resolved addresses
+    for (const std::string& host : {std::string("127.0.0.1"), std::string("localhost")}) {
+        bool rejected = false;
+        try {
+            (void)TcpStream::connect(host, rpc.port(), 1000, true);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
+
+    // QP-06: stalled HTTP client does not hang or UAF on RpcServer::stop()
+    TcpStream stalled = TcpStream::connect("127.0.0.1", rpc.port(), 2000, false);
+    assert(stalled.send_all("POST / HTTP/1.1\r\nContent-Length: 4096\r\n\r\n{"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    auto stop_t0 = std::chrono::steady_clock::now();
+    rpc.stop();
+    auto stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stop_t0).count();
+    assert(stop_ms < 1000);
+    node.stop();
+    fs::remove_all(dir);
+}
+
 int main() {
+    std::cout << "[1/9] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
     test_multi_node_sync_mempool_and_rpc();
+    std::cout << "[2/9] test_fork_resolution_and_chain_reorg\n" << std::flush;
     test_fork_resolution_and_chain_reorg();
+    std::cout << "[3/9] test_security_and_weaknesses\n" << std::flush;
     test_security_and_weaknesses();
+    std::cout << "[4/9] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
     test_risk_tiers_auth_storage_ping_and_pool();
+    std::cout << "[5/9] test_pipelined_ibd_over_64_blocks\n" << std::flush;
     test_pipelined_ibd_over_64_blocks();
+    std::cout << "[6/9] test_seed_shutdown_peer_continuity\n" << std::flush;
     test_seed_shutdown_peer_continuity();
+    std::cout << "[7/9] test_mempool_sync_on_handshake\n" << std::flush;
     test_mempool_sync_on_handshake();
+    std::cout << "[8/9] test_p2p_dos_and_pool_hardening\n" << std::flush;
+    test_p2p_dos_and_pool_hardening();
+    std::cout << "[9/9] test_audit_integration_hardening\n" << std::flush;
+    test_audit_integration_hardening();
     std::cout << "ALL MULTI-NODE, RPC, REORG & SECURITY TESTS PASSED\n";
     return 0;
 }

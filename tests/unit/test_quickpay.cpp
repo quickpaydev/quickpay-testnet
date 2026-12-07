@@ -644,6 +644,163 @@ static void test_quantum_resistant_pq_sha3() {
     assert(!is_valid_qkh_address_for_network(tampered_qh, "01"));
 }
 
+static void test_protocol_hardening_guards() {
+    // 1. JSON recursion depth limit blocks stack-overflow payloads
+    std::string deep(64, '[');
+    deep.append(64, ']');
+    bool depth_rejected = false;
+    try {
+        (void)JsonValue::parse(deep);
+    } catch (const std::invalid_argument&) {
+        depth_rejected = true;
+    }
+    assert(depth_rejected);
+
+    // 2. Testnet/Mainnet blocks below default_diff PoW floor fail fast before TX checks
+    QuickPayChain testnet("01", DEFAULT_MAX_BLOCK_WEIGHT);
+    std::vector<uint8_t> sk(32, 0x33);
+    std::string miner_tn = derive_qkh_address(derive_pq_public_key(sk), 0x78);
+    Block weak_tn = Block::mine("01", "0", 1, std::string(64, 'a'), 1764835300ULL,
+                                miner_tn, Decimal::parse("100.00000000"), "0", {});
+    bool only_one_zero = (weak_tn.header.block_hash.size() >= 2 && weak_tn.header.block_hash[1] != '0');
+    if (only_one_zero) {
+        ValidationResult res = testnet.submit_wire_block(weak_tn.serialize_wire());
+        assert(!res.valid);
+    }
+
+    // 3. Orphan pool FIFO eviction allows new orphans even after 256 stale buckets
+    QuickPayChain orph_chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
+    std::string miner_rt = derive_qkh_address(derive_pq_public_key(sk), 0x78);
+    orph_chain.create_genesis(miner_rt, Decimal::parse("100.00000000"), "0", 1764835200ULL);
+    for (int i = 0; i < 270; ++i) {
+        std::ostringstream ph;
+        ph << std::hex << std::setw(64) << std::setfill('0') << (i + 1);
+        Block ob = Block::mine("02", "0", 50 + static_cast<uint64_t>(i), ph.str(),
+                               1764835300ULL + static_cast<uint64_t>(i),
+                               miner_rt, Decimal::parse("100.00000000"), "0", {});
+        ValidationResult ores = orph_chain.submit_wire_block(ob.serialize_wire());
+        assert(ores.valid && ores.is_orphan);
+    }
+    assert(orph_chain.orphan_count() <= 256);
+}
+
+static void test_audit_qp_remediations() {
+    // QP-07: OS CSPRNG generates non-zero, distinct 32-byte keys
+    std::vector<uint8_t> r1 = crypto_random_bytes(32);
+    std::vector<uint8_t> r2 = crypto_random_bytes(32);
+    assert(r1.size() == 32 && r2.size() == 32);
+    assert(r1 != std::vector<uint8_t>(32, 0));
+    assert(r1 != r2);
+
+    // QP-01: WOTS+ leaf index strictly rejects out-of-range (>= 128) instead of wrapping mod 128
+    std::vector<uint8_t> sk(32, 0x42);
+    std::vector<uint8_t> msg = {'q', 'p', '-', '0', '1'};
+    bool oob_threw = false;
+    try {
+        (void)quantum_signature_scheme().sign_with_leaf(sk, msg, static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT));
+    } catch (const std::out_of_range&) {
+        oob_threw = true;
+    }
+    assert(oob_threw);
+
+    // QP-02: Ed25519 verifier rejects identity point (01 00..00) and all-zero pubkey (00..00)
+    Ed25519SignatureScheme ed;
+    std::string id_pub = "0201" + std::string(62, '0');
+    std::string zero_pub = "02" + std::string(64, '0');
+    std::string trivial_sig = "01" + std::string(126, '0');
+    assert(!ed.verify(id_pub, msg, trivial_sig));
+    assert(!ed.verify(zero_pub, msg, trivial_sig));
+
+    // QP-14: Strict UTF-16 surrogate pair decoding and unpaired surrogate rejection
+    JsonValue emoji = JsonValue::parse("\"\\uD83D\\uDE00\"");
+    assert(emoji.is_string() && emoji.as_string() == "\xF0\x9F\x98\x80");
+    for (const std::string& bad_json : {std::string("\"\\uD800\""),
+                                        std::string("\"\\uDC00\""),
+                                        std::string("\"\\uD800a\"")}) {
+        bool threw = false;
+        try {
+            (void)JsonValue::parse(bad_json);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        assert(threw);
+    }
+
+    // QP-04: Branch-local ASERT height-1 anchor timestamp
+    std::string miner = derive_qkh_address(derive_pq_public_key(sk), 0x78);
+    uint64_t t0 = 1764835200ULL;
+    QuickPayChain asert_chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
+    Block gen = asert_chain.create_genesis(miner, Decimal::parse("100.00000000"), "0", t0);
+
+    Block branch_a1 = Block::mine("02", "0", 1, gen.header.block_hash, t0 + 1,
+                                  miner, Decimal::parse("100.00000000"), "0", {});
+    assert(asert_chain.submit_wire_block(branch_a1.serialize_wire()).valid);
+
+    Block branch_b1 = Block::mine("02", "0", 1, gen.header.block_hash, t0 + 1800,
+                                  miner, Decimal::parse("100.00000000"), "0", {});
+    assert(asert_chain.submit_wire_block(branch_b1.serialize_wire()).valid);
+    const std::string diff_b_before = asert_chain.expected_difficulty_prefix(branch_b1.header.block_hash);
+
+    // Extending active branch A must not alter ASERT expectation on competing branch B
+    Block branch_a2 = Block::mine("02", asert_chain.expected_difficulty_prefix(branch_a1.header.block_hash),
+                                  2, branch_a1.header.block_hash, t0 + 2,
+                                  miner, Decimal::parse("100.00000000"), "0", {});
+    assert(asert_chain.submit_wire_block(branch_a2.serialize_wire()).valid);
+    assert(asert_chain.expected_difficulty_prefix(branch_b1.header.block_hash) == diff_b_before);
+
+    // QP-05: Fast-load wire block verifies hash, PoW, and expected_hash
+    QuickPayChain load_chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
+    Block rt_gen = load_chain.create_genesis(miner, Decimal::parse("100.00000000"), "0", t0);
+    std::string gen_wire = rt_gen.serialize_wire();
+    QuickPayChain bad_hash_chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
+    assert(!bad_hash_chain.load_trusted_wire_block(gen_wire, std::string(64, 'f')).valid);
+    Block tampered_blk = rt_gen;
+    tampered_blk.header.timestamp += 1; // invalidates block_hash even with empty expected_hash
+    assert(!bad_hash_chain.load_trusted_wire_block(tampered_blk.serialize_wire(), "").valid);
+    assert(bad_hash_chain.load_trusted_wire_block(gen_wire, "").valid);
+
+    // Wrong network wire fails fast-load
+    QuickPayChain wrong_net("01", DEFAULT_MAX_BLOCK_WEIGHT);
+    assert(!wrong_net.load_trusted_wire_block(gen_wire, rt_gen.header.block_hash).valid);
+
+    // QP-10 & QP-09: Rejected deep reorg is not retained; side-chain blocks are bounded
+    QuickPayChain bound_chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
+    Block b0 = bound_chain.create_genesis(miner, Decimal::parse("100.00000000"), "0", t0);
+    std::string cur = b0.header.block_hash;
+    for (uint64_t h = 1; h <= 101; ++h) {
+        std::string d = bound_chain.expected_difficulty_prefix(cur);
+        Block blk = Block::mine("02", d, h, cur, t0 + h * 60,
+                                miner, bound_chain.expected_block_reward(h), d, {});
+        assert(bound_chain.submit_wire_block(blk.serialize_wire()).valid);
+        cur = blk.header.block_hash;
+    }
+    std::string fork_cur = b0.header.block_hash;
+    for (uint64_t h = 1; h <= 101; ++h) {
+        std::string d = bound_chain.expected_difficulty_prefix(fork_cur);
+        Block fblk = Block::mine("02", d, h, fork_cur, t0 + 10000 + h * 60,
+                                 miner, bound_chain.expected_block_reward(h), d, {});
+        assert(bound_chain.submit_wire_block(fblk.serialize_wire()).valid);
+        fork_cur = fblk.header.block_hash;
+    }
+    std::string deep_d = bound_chain.expected_difficulty_prefix(fork_cur);
+    Block deep_fork = Block::mine("02", deep_d, 102, fork_cur, t0 + 10000 + 102 * 60,
+                                  miner, bound_chain.expected_block_reward(102), deep_d, {});
+    ValidationResult deep_res = bound_chain.submit_wire_block(deep_fork.serialize_wire());
+    assert(!deep_res.valid);
+    assert(!bound_chain.has_block(deep_fork.header.block_hash));
+
+    std::vector<std::string> side_hashes;
+    for (uint64_t i = 0; i < 530; ++i) {
+        Block sb = Block::mine("02", "0", 1, b0.header.block_hash, t0 + 5000 + i,
+                               miner, Decimal::parse("100.00000000"), "0", {});
+        ValidationResult sres = bound_chain.submit_wire_block(sb.serialize_wire());
+        assert(sres.valid);
+        side_hashes.push_back(sb.header.block_hash);
+    }
+    assert(!bound_chain.has_block(side_hashes.front()));
+    assert(bound_chain.has_block(side_hashes.back()));
+}
+
 int main() {
     test_sha3_256_and_hash256();
     test_decimal_quantization_round_half_up();
@@ -654,6 +811,8 @@ int main() {
     test_security_penetration_remediations();
     test_qkpk_pack_storage_and_trusted_load();
     test_quantum_resistant_pq_sha3();
+    test_protocol_hardening_guards();
+    test_audit_qp_remediations();
     std::cout << "ALL QUICKPAY UNIT & ASSERT TAMPER TESTS PASSED\n";
     return 0;
 }

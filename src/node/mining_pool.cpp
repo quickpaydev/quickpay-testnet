@@ -65,6 +65,15 @@ PoolWorkLease MiningPool::assign_work(const std::string& worker_qkh, const std::
         seen_shares_.clear();
     }
 
+    constexpr size_t MAX_ACTIVE_LEASES = 2048;
+    while (active_leases_.size() >= MAX_ACTIVE_LEASES) {
+        uint64_t oldest_id = active_leases_.begin()->first;
+        for (const auto& kv : active_leases_) {
+            if (kv.first < oldest_id) oldest_id = kv.first;
+        }
+        active_leases_.erase(oldest_id);
+    }
+
     uint64_t wid = next_work_id_++;
     uint64_t start_n = next_nonce_cursor_;
     uint64_t end_n = start_n + config_.nonce_lease_size - 1;

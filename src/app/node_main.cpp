@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -89,6 +90,8 @@ int main(int argc, char* argv[]) {
             }
         } else if (arg == "--daemon") {
             daemon_mode = true;
+        } else if (arg == "--verify-blocks") {
+            cfg.verify_all_blocks_on_load = true;
         } else if (arg == "--no-dns-seed") {
             no_dns_seed = true;
         } else if (arg == "--seed" && i + 1 < argc) {
@@ -98,6 +101,12 @@ int main(int argc, char* argv[]) {
                 cfg.seed_peers.emplace_back(hp.substr(0, colon),
                                             static_cast<uint16_t>(std::stoi(hp.substr(colon + 1))));
             }
+        }
+    }
+
+    if (rpc_token.empty()) {
+        if (const char* env_tok = std::getenv("QUICKPAY_RPC_TOKEN")) {
+            rpc_token = env_tok;
         }
     }
 

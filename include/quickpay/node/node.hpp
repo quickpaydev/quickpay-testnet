@@ -40,6 +40,7 @@ struct NodeConfig {
     size_t db_cache_mb = 128;
     size_t prune_keep_blocks = 0;
     bool enable_rpc = true;
+    bool verify_all_blocks_on_load = false;
     std::map<uint64_t, std::string> checkpoints;
     std::function<void(const std::string&)> on_log;
 };
@@ -176,6 +177,7 @@ private:
         std::deque<std::string> sync_queue;
         std::set<std::string> inflight_blocks;
         std::chrono::steady_clock::time_point last_sync_activity = std::chrono::steady_clock::now();
+        uint32_t sync_stalls = 0;
     };
 
     NodeConfig config_;
@@ -187,7 +189,7 @@ private:
     Mempool mempool_;
     BlockStore store_;
 
-    void connect_peer_async(const std::string& host, uint16_t port);
+    void connect_peer_async(const std::string& host, uint16_t port, bool is_seed = false);
 
     mutable std::mutex peers_mu_;
     std::unordered_map<uint64_t, std::shared_ptr<PeerConn>> peers_;

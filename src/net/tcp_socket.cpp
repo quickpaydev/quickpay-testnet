@@ -20,6 +20,7 @@ constexpr SOCKET INVALID_SOCKET = -1;
 #endif
 
 #include <atomic>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -48,6 +49,51 @@ void ensure_wsa_initialized() {
 #endif
 }
 
+bool is_public_ipv4_addr(const struct in_addr& addr) {
+    uint32_t ip = ntohl(addr.s_addr);
+    uint8_t b0 = static_cast<uint8_t>((ip >> 24) & 0xFF);
+    uint8_t b1 = static_cast<uint8_t>((ip >> 16) & 0xFF);
+    if (b0 == 0) return false;                          // 0.0.0.0/8
+    if (b0 == 10) return false;                         // 10.0.0.0/8 (RFC1918)
+    if (b0 == 127) return false;                        // 127.0.0.0/8 (loopback)
+    if (b0 == 169 && b1 == 254) return false;           // 169.254.0.0/16 (link-local)
+    if (b0 == 172 && b1 >= 16 && b1 <= 31) return false;// 172.16.0.0/12 (RFC1918)
+    if (b0 == 192 && b1 == 168) return false;           // 192.168.0.0/16 (RFC1918)
+    if (b0 == 100 && b1 >= 64 && b1 <= 127) return false;// 100.64.0.0/10 (CGNAT)
+    if (b0 >= 224) return false;                        // multicast / reserved
+    return true;
+}
+
+bool is_public_sockaddr(const struct sockaddr* sa) {
+    if (!sa) return false;
+    if (sa->sa_family == AF_INET) {
+        const auto* sin = reinterpret_cast<const struct sockaddr_in*>(sa);
+        return is_public_ipv4_addr(sin->sin_addr);
+    }
+    if (sa->sa_family == AF_INET6) {
+        const auto* sin6 = reinterpret_cast<const struct sockaddr_in6*>(sa);
+        const uint8_t* b = sin6->sin6_addr.s6_addr;
+        bool all_zero = true;
+        for (int i = 0; i < 15; ++i) {
+            if (b[i] != 0) { all_zero = false; break; }
+        }
+        if (all_zero && (b[15] == 0 || b[15] == 1)) return false; // :: or ::1
+        if ((b[0] & 0xFE) == 0xFC) return false;                  // fc00::/7 ULA
+        if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return false;  // fe80::/10 link-local
+        if (b[0] == 0xFF) return false;                           // ff00::/8 multicast
+        // ::ffff:0:0/96 IPv4-mapped IPv6
+        bool is_v4_mapped = true;
+        for (int i = 0; i < 10; ++i) if (b[i] != 0) { is_v4_mapped = false; break; }
+        if (is_v4_mapped && b[10] == 0xFF && b[11] == 0xFF) {
+            struct in_addr v4{};
+            std::memcpy(&v4, b + 12, 4);
+            return is_public_ipv4_addr(v4);
+        }
+        return true;
+    }
+    return false;
+}
+
 }
 
 WsaGuard::WsaGuard() {
@@ -60,7 +106,8 @@ TcpStream::~TcpStream() {
     close();
 }
 
-TcpStream::TcpStream(TcpStream&& other) noexcept : sock_(other.sock_) {
+TcpStream::TcpStream(TcpStream&& other) noexcept
+    : sock_(other.sock_), abort_handle_(std::move(other.abort_handle_)) {
     other.sock_ = INVALID_HANDLE_VAL;
 }
 
@@ -68,15 +115,63 @@ TcpStream& TcpStream::operator=(TcpStream&& other) noexcept {
     if (this != &other) {
         close();
         sock_ = other.sock_;
+        abort_handle_ = std::move(other.abort_handle_);
         other.sock_ = INVALID_HANDLE_VAL;
     }
     return *this;
 }
 
+std::shared_ptr<std::atomic<uintptr_t>> TcpStream::share_abort_handle() {
+    if (!abort_handle_) {
+        abort_handle_ = std::make_shared<std::atomic<uintptr_t>>(sock_);
+    }
+    return abort_handle_;
+}
+
+void TcpStream::abort_shared_handle(const std::shared_ptr<std::atomic<uintptr_t>>& handle) {
+    if (!handle) return;
+#ifdef _WIN32
+    uintptr_t h = handle->exchange(INVALID_HANDLE_VAL);
+    if (h != INVALID_HANDLE_VAL) {
+        ::shutdown(static_cast<SOCKET>(h), SD_BOTH);
+        closesocket(static_cast<SOCKET>(h));
+    }
+#else
+    // Keep the descriptor owned by TcpStream until close() runs on the worker so another
+    // thread cannot reuse the fd number while recv()/send() is tearing down; shutdown()
+    // immediately unblocks blocking socket calls on POSIX.
+    uintptr_t h = handle->load();
+    if (h != INVALID_HANDLE_VAL) {
+        ::shutdown(static_cast<SOCKET>(h), SHUT_RDWR);
+    }
+#endif
+}
+
+void TcpStream::close_handle(uintptr_t handle) {
+    if (handle != INVALID_HANDLE_VAL) {
+#ifdef _WIN32
+        ::shutdown(static_cast<SOCKET>(handle), SD_BOTH);
+        closesocket(static_cast<SOCKET>(handle));
+#else
+        ::shutdown(static_cast<SOCKET>(handle), SHUT_RDWR);
+#endif
+    }
+}
+
 void TcpStream::close() {
-    if (sock_ != INVALID_HANDLE_VAL) {
-        closesocket(static_cast<SOCKET>(sock_));
-        sock_ = INVALID_HANDLE_VAL;
+    uintptr_t h = sock_;
+    sock_ = INVALID_HANDLE_VAL;
+    if (abort_handle_) {
+        h = abort_handle_->exchange(INVALID_HANDLE_VAL);
+        abort_handle_.reset();
+    }
+    if (h != INVALID_HANDLE_VAL) {
+#ifdef _WIN32
+        ::shutdown(static_cast<SOCKET>(h), SD_BOTH);
+#else
+        ::shutdown(static_cast<SOCKET>(h), SHUT_RDWR);
+#endif
+        closesocket(static_cast<SOCKET>(h));
     }
 }
 
@@ -138,7 +233,7 @@ bool TcpStream::recv_some(size_t max_bytes, std::string& out) {
     return true;
 }
 
-TcpStream TcpStream::connect(const std::string& host, uint16_t port, int timeout_ms) {
+TcpStream TcpStream::connect(const std::string& host, uint16_t port, int timeout_ms, bool require_public_ip) {
     WsaGuard wsa;
     (void)wsa;
     struct addrinfo hints{};
@@ -152,21 +247,30 @@ TcpStream TcpStream::connect(const std::string& host, uint16_t port, int timeout
         throw std::runtime_error("DNS/address resolution failed for " + host + ":" + port_str);
     }
 
-    SOCKET s = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (s == INVALID_SOCKET) {
-        freeaddrinfo(res);
-        throw std::runtime_error("Failed to create TCP socket");
-    }
-
-    TcpStream stream(static_cast<uintptr_t>(s));
-    stream.set_timeout_ms(timeout_ms);
-
-    if (::connect(s, res->ai_addr, static_cast<int>(res->ai_addrlen)) != 0) {
-        freeaddrinfo(res);
-        throw std::runtime_error("TCP connect failed to " + host + ":" + port_str);
+    bool saw_candidate = false;
+    bool rejected_non_public = false;
+    for (struct addrinfo* rp = res; rp != nullptr; rp = rp->ai_next) {
+        saw_candidate = true;
+        if (require_public_ip && !is_public_sockaddr(rp->ai_addr)) {
+            rejected_non_public = true;
+            continue;
+        }
+        SOCKET s = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
+        if (s == INVALID_SOCKET) {
+            continue;
+        }
+        TcpStream stream(static_cast<uintptr_t>(s));
+        stream.set_timeout_ms(timeout_ms);
+        if (::connect(s, rp->ai_addr, static_cast<int>(rp->ai_addrlen)) == 0) {
+            freeaddrinfo(res);
+            return stream;
+        }
     }
     freeaddrinfo(res);
-    return stream;
+    if (saw_candidate && rejected_non_public) {
+        throw std::runtime_error("Refusing outbound peer connection to non-public/loopback resolved IP for " + host);
+    }
+    throw std::runtime_error("TCP connect failed to " + host + ":" + port_str);
 }
 
 std::string TcpStream::remote_ip() const {

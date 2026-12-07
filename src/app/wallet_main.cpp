@@ -8,10 +8,12 @@
 #include "quickpay/rpc/rpc_server.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
-#include <random>
+#include <set>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -27,19 +29,147 @@ struct WalletEntry {
 };
 
 static std::vector<uint8_t> derive_proto_pubkey(const std::vector<uint8_t>& priv) {
-    return derive_ed25519_public_key(priv);
+    return derive_pq_public_key(priv);
+}
+
+static std::set<uint32_t> load_wallet_used_leaves(const std::string& wallet_path, const std::string& pubkey_hex) {
+    std::set<uint32_t> out;
+    std::ifstream ifs(wallet_path + ".leaves.json", std::ios::binary);
+    if (!ifs) return out;
+    try {
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        JsonValue v = JsonValue::parse(oss.str());
+        const auto& obj = v.as_object();
+        auto it = obj.find(pubkey_hex);
+        if (it != obj.end() && it->second.is_array()) {
+            for (const auto& elem : it->second.as_array()) {
+                if (elem.is_int() && elem.as_int() >= 0) {
+                    out.insert(static_cast<uint32_t>(elem.as_int()) % QuantumHashSignatureScheme::LEAF_COUNT);
+                }
+            }
+        }
+    } catch (...) {}
+    return out;
+}
+
+static void record_wallet_used_leaf(const std::string& wallet_path, const std::string& pubkey_hex, uint32_t leaf_idx) {
+    std::string path = wallet_path + ".leaves.json";
+    JsonObject root;
+    {
+        std::ifstream ifs(path, std::ios::binary);
+        if (ifs) {
+            try {
+                std::ostringstream oss;
+                oss << ifs.rdbuf();
+                JsonValue v = JsonValue::parse(oss.str());
+                if (v.is_object()) root = v.as_object();
+            } catch (...) {}
+        }
+    }
+    std::set<uint32_t> used = load_wallet_used_leaves(wallet_path, pubkey_hex);
+    used.insert(leaf_idx % static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT));
+    JsonArray arr;
+    for (uint32_t l : used) arr.emplace_back(static_cast<uint64_t>(l));
+    root[pubkey_hex] = JsonValue(std::move(arr));
+    std::string tmp = path + ".tmp";
+    {
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+        if (ofs) ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+    }
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        fs::remove(path, ec);
+        fs::rename(tmp, path, ec);
+    }
+}
+
+static int64_t next_wallet_unused_leaf(const std::string& wallet_path,
+                                       const std::string& pubkey_hex,
+                                       const std::set<uint32_t>& extra_used = {}) {
+    std::set<uint32_t> used = load_wallet_used_leaves(wallet_path, pubkey_hex);
+    used.insert(extra_used.begin(), extra_used.end());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+        if (used.count(i) == 0) return static_cast<int64_t>(i);
+    }
+    return -1;
 }
 
 static std::vector<uint8_t> generate_random_privkey() {
-    std::random_device rd;
-    std::vector<uint8_t> priv(32);
-    for (size_t i = 0; i < 32; ++i) {
-        priv[i] = static_cast<uint8_t>(rd() & 0xFF);
-    }
-    return priv;
+    return crypto_random_bytes(32);
 }
 
-static std::vector<WalletEntry> load_wallet(const std::string& path) {
+struct CliDerivedKeys {
+    std::array<uint8_t, 32> enc_key{};
+    std::array<uint8_t, 32> mac_key{};
+};
+
+static CliDerivedKeys derive_cli_wallet_keys(const std::string& passphrase, const std::vector<uint8_t>& salt) {
+    std::vector<uint8_t> buf;
+    buf.reserve(64 + salt.size() + passphrase.size());
+    buf.insert(buf.end(), salt.begin(), salt.end());
+    buf.insert(buf.end(), passphrase.begin(), passphrase.end());
+    Digest64 st = sha3_512(buf);
+    for (int round = 0; round < 100000; ++round) {
+        buf.clear();
+        buf.insert(buf.end(), st.begin(), st.end());
+        buf.insert(buf.end(), salt.begin(), salt.end());
+        buf.insert(buf.end(), passphrase.begin(), passphrase.end());
+        st = sha3_512(buf);
+    }
+    CliDerivedKeys dk;
+    std::copy_n(st.begin(), 32, dk.enc_key.begin());
+    std::copy_n(st.begin() + 32, 32, dk.mac_key.begin());
+    return dk;
+}
+
+static std::vector<uint8_t> xor_stream_crypt(const std::array<uint8_t, 32>& enc_key,
+                                             const std::vector<uint8_t>& nonce,
+                                             const std::vector<uint8_t>& input) {
+    std::vector<uint8_t> out(input.size());
+    size_t offset = 0;
+    uint32_t counter = 0;
+    while (offset < input.size()) {
+        std::vector<uint8_t> block_in;
+        block_in.reserve(32 + nonce.size() + 4);
+        block_in.insert(block_in.end(), enc_key.begin(), enc_key.end());
+        block_in.insert(block_in.end(), nonce.begin(), nonce.end());
+        block_in.push_back(static_cast<uint8_t>((counter >> 24) & 0xFF));
+        block_in.push_back(static_cast<uint8_t>((counter >> 16) & 0xFF));
+        block_in.push_back(static_cast<uint8_t>((counter >> 8) & 0xFF));
+        block_in.push_back(static_cast<uint8_t>(counter & 0xFF));
+        Digest32 ks = sha3_256(block_in);
+        size_t chunk = std::min<size_t>(32, input.size() - offset);
+        for (size_t i = 0; i < chunk; ++i) {
+            out[offset + i] = input[offset + i] ^ ks[i];
+        }
+        offset += chunk;
+        ++counter;
+    }
+    return out;
+}
+
+static Digest32 compute_cli_wallet_mac(const std::array<uint8_t, 32>& mac_key,
+                                       const std::vector<uint8_t>& nonce,
+                                       const std::vector<uint8_t>& ciphertext) {
+    std::vector<uint8_t> in;
+    in.reserve(32 + nonce.size() + ciphertext.size());
+    in.insert(in.end(), mac_key.begin(), mac_key.end());
+    in.insert(in.end(), nonce.begin(), nonce.end());
+    in.insert(in.end(), ciphertext.begin(), ciphertext.end());
+    return sha3_256(in);
+}
+
+static void restrict_wallet_file_perms(const std::string& path) {
+    std::error_code ec;
+    fs::permissions(path,
+                    fs::perms::owner_read | fs::perms::owner_write,
+                    fs::perm_options::replace,
+                    ec);
+}
+
+static std::vector<WalletEntry> load_wallet(const std::string& path, const std::string& passphrase = "") {
     std::vector<WalletEntry> entries;
     if (!fs::exists(path)) return entries;
     std::ifstream ifs(path);
@@ -49,7 +179,36 @@ static std::vector<WalletEntry> load_wallet(const std::string& path) {
     std::string content = oss.str();
     if (content.empty()) return entries;
     JsonValue root = JsonValue::parse(content);
-    for (const auto& item : root.as_object().at("keys").as_array()) {
+    const auto& obj = root.as_object();
+    if (obj.count("encrypted") && obj.at("encrypted").is_bool() && obj.at("encrypted").as_bool()) {
+        if (passphrase.empty()) {
+            throw std::runtime_error("Wallet is encrypted. Pass --passphrase or set QUICKPAY_WALLET_PASSPHRASE");
+        }
+        std::vector<uint8_t> salt = hex_to_bytes(obj.at("salt").as_string());
+        std::vector<uint8_t> nonce = hex_to_bytes(obj.at("nonce").as_string());
+        std::vector<uint8_t> ct = hex_to_bytes(obj.at("ciphertext").as_string());
+        std::vector<uint8_t> exp_mac = hex_to_bytes(obj.at("mac").as_string());
+        CliDerivedKeys dk = derive_cli_wallet_keys(passphrase, salt);
+        Digest32 act_mac = compute_cli_wallet_mac(dk.mac_key, nonce, ct);
+        uint8_t diff = (exp_mac.size() == 32) ? 0 : 1;
+        if (exp_mac.size() == 32) {
+            for (size_t i = 0; i < 32; ++i) diff |= (act_mac[i] ^ exp_mac[i]);
+        }
+        if (diff != 0) throw std::runtime_error("Incorrect wallet passphrase or tampered wallet MAC");
+        std::vector<uint8_t> pt = xor_stream_crypt(dk.enc_key, nonce, ct);
+        JsonValue keys_val = JsonValue::parse(std::string(pt.begin(), pt.end()));
+        for (const auto& item : keys_val.as_array()) {
+            const auto& o = item.as_object();
+            entries.push_back({
+                o.at("label").as_string(),
+                o.at("address").as_string(),
+                o.at("pubkey").as_string(),
+                o.at("privkey").as_string()
+            });
+        }
+        return entries;
+    }
+    for (const auto& item : obj.at("keys").as_array()) {
         const auto& o = item.as_object();
         entries.push_back({
             o.at("label").as_string(),
@@ -61,26 +220,68 @@ static std::vector<WalletEntry> load_wallet(const std::string& path) {
     return entries;
 }
 
-static void save_wallet(const std::string& path, const std::vector<WalletEntry>& entries) {
-    JsonArray arr;
-    for (const auto& e : entries) {
-        JsonObject o;
-        o["address"] = JsonValue(e.address);
-        o["label"] = JsonValue(e.label);
-        o["privkey"] = JsonValue(e.privkey_hex);
-        o["pubkey"] = JsonValue(e.pubkey_hex);
-        arr.emplace_back(std::move(o));
-    }
+static void save_wallet(const std::string& path,
+                        const std::vector<WalletEntry>& entries,
+                        const std::string& passphrase = "") {
     JsonObject root;
-    root["keys"] = JsonValue(std::move(arr));
-    root["version"] = JsonValue(1);
+    if (!passphrase.empty()) {
+        JsonArray keys_arr;
+        JsonArray pub_arr;
+        for (const auto& e : entries) {
+            JsonObject o;
+            o["address"] = JsonValue(e.address);
+            o["label"] = JsonValue(e.label);
+            o["privkey"] = JsonValue(e.privkey_hex);
+            o["pubkey"] = JsonValue(e.pubkey_hex);
+            keys_arr.emplace_back(std::move(o));
+
+            JsonObject po;
+            po["address"] = JsonValue(e.address);
+            po["label"] = JsonValue(e.label);
+            po["pubkey"] = JsonValue(e.pubkey_hex);
+            pub_arr.emplace_back(std::move(po));
+        }
+        std::string plain_json = JsonValue(std::move(keys_arr)).dump_canonical();
+        std::vector<uint8_t> pt(plain_json.begin(), plain_json.end());
+        std::vector<uint8_t> salt = crypto_random_bytes(16);
+        std::vector<uint8_t> nonce = crypto_random_bytes(16);
+        CliDerivedKeys dk = derive_cli_wallet_keys(passphrase, salt);
+        std::vector<uint8_t> ct = xor_stream_crypt(dk.enc_key, nonce, pt);
+        Digest32 mac = compute_cli_wallet_mac(dk.mac_key, nonce, ct);
+        root["addresses"] = JsonValue(std::move(pub_arr));
+        root["ciphertext"] = JsonValue(bytes_to_hex(ct));
+        root["encrypted"] = JsonValue(true);
+        root["kdf"] = JsonValue(std::string("QP-SHA3-512-100K"));
+        root["mac"] = JsonValue(bytes_to_hex(mac));
+        root["nonce"] = JsonValue(bytes_to_hex(nonce));
+        root["salt"] = JsonValue(bytes_to_hex(salt));
+        root["version"] = JsonValue(2);
+    } else {
+        JsonArray arr;
+        for (const auto& e : entries) {
+            JsonObject o;
+            o["address"] = JsonValue(e.address);
+            o["label"] = JsonValue(e.label);
+            o["privkey"] = JsonValue(e.privkey_hex);
+            o["pubkey"] = JsonValue(e.pubkey_hex);
+            arr.emplace_back(std::move(o));
+        }
+        root["keys"] = JsonValue(std::move(arr));
+        root["version"] = JsonValue(1);
+    }
     std::string tmp = path + ".tmp";
     {
-        std::ofstream ofs(tmp, std::ios::trunc);
+        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
         if (!ofs) throw std::runtime_error("Cannot write wallet file: " + path);
         ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
     }
-    fs::rename(tmp, path);
+    std::error_code ec;
+    fs::rename(tmp, path, ec);
+    if (ec) {
+        fs::remove(path, ec);
+        fs::rename(tmp, path, ec);
+    }
+    restrict_wallet_file_perms(path);
 }
 
 static const WalletEntry* find_entry(const std::vector<WalletEntry>& entries, const std::string& query) {
@@ -97,8 +298,10 @@ static void print_usage() {
               << "  --wallet <path>       Wallet JSON file (default: quickpay_wallet.json)\n"
               << "  --rpc-host <host>     Node RPC host (default: 127.0.0.1)\n"
               << "  --rpc-port <port>     Node RPC port (auto-detects 28401/18401/38401 if omitted)\n"
-              << "  --rpc-token <token>   Node RPC Bearer token\n\n"
+              << "  --rpc-token <token>   Node RPC Bearer token (or QUICKPAY_RPC_TOKEN env)\n"
+              << "  --passphrase <pass>   Encrypt/decrypt wallet (or QUICKPAY_WALLET_PASSPHRASE env)\n\n"
               << "Commands:\n"
+              << "  encrypt <passphrase>                       Encrypt wallet at rest\n"
               << "  new-address [label]                        Generate new keypair & QKH address\n"
               << "  import-key <priv_hex> [label]              Import 32-byte private key\n"
               << "  list-addresses [--live]                    List wallet addresses (with optional live balances)\n"
@@ -122,6 +325,7 @@ int main(int argc, char* argv[]) {
     uint16_t port = 28401;
     bool port_explicit = false;
     std::string token;
+    std::string passphrase;
     std::vector<std::string> pos;
 
     for (int i = 1; i < argc; ++i) {
@@ -136,8 +340,16 @@ int main(int argc, char* argv[]) {
             port_explicit = true;
         }
         else if (a == "--rpc-token" && i + 1 < argc) token = argv[++i];
+        else if (a == "--passphrase" && i + 1 < argc) passphrase = argv[++i];
         else if (a == "--help" || a == "-h") { print_usage(); return 0; }
         else pos.push_back(a);
+    }
+
+    if (token.empty()) {
+        if (const char* env_tok = std::getenv("QUICKPAY_RPC_TOKEN")) token = env_tok;
+    }
+    if (passphrase.empty()) {
+        if (const char* env_pw = std::getenv("QUICKPAY_WALLET_PASSPHRASE")) passphrase = env_pw;
     }
 
     if (pos.empty()) {
@@ -168,14 +380,21 @@ int main(int argc, char* argv[]) {
     };
 
     try {
+        if (cmd == "encrypt" && pos.size() >= 2) {
+            auto entries = load_wallet(wallet_path, passphrase);
+            save_wallet(wallet_path, entries, pos[1]);
+            std::cout << "Wallet encrypted (" << entries.size() << " keys)\n";
+            return 0;
+        }
+
         if (cmd == "new-address") {
             std::string label = (pos.size() >= 2) ? pos[1] : "";
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             auto priv = generate_random_privkey();
             auto pub = derive_proto_pubkey(priv);
             std::string addr = derive_qkh_address(pub);
             entries.push_back({label, addr, bytes_to_hex(pub), bytes_to_hex(priv)});
-            save_wallet(wallet_path, entries);
+            save_wallet(wallet_path, entries, passphrase);
             std::cout << addr << "\n";
             return 0;
         }
@@ -190,10 +409,10 @@ int main(int argc, char* argv[]) {
             std::string label = (pos.size() >= 3) ? pos[2] : "";
             auto pub = derive_proto_pubkey(priv);
             std::string addr = derive_qkh_address(pub);
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             if (find_entry(entries, addr) == nullptr) {
                 entries.push_back({label, addr, bytes_to_hex(pub), bytes_to_hex(priv)});
-                save_wallet(wallet_path, entries);
+                save_wallet(wallet_path, entries, passphrase);
             }
             std::cout << addr << "\n";
             return 0;
@@ -201,7 +420,7 @@ int main(int argc, char* argv[]) {
 
         if (cmd == "list-addresses") {
             bool live = (pos.size() >= 2 && pos[1] == "--live");
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             for (const auto& e : entries) {
                 std::cout << e.address << "  label=" << (e.label.empty() ? "-" : e.label);
                 if (live) {
@@ -218,7 +437,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (cmd == "export-key" && pos.size() >= 2) {
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             const WalletEntry* e = find_entry(entries, pos[1]);
             if (!e) { std::cerr << "Address/label not found in wallet\n"; return 1; }
             std::cout << "address=" << e->address << "\n"
@@ -241,7 +460,7 @@ int main(int argc, char* argv[]) {
 
         if (cmd == "balance") {
             if (pos.size() >= 2) {
-                auto entries = load_wallet(wallet_path);
+                auto entries = load_wallet(wallet_path, passphrase);
                 const WalletEntry* e = find_entry(entries, pos[1]);
                 std::string target = e ? e->address : pos[1];
                 if (pos.size() >= 4 && std::string(pos[1]).find('.') != std::string::npos) {
@@ -255,7 +474,7 @@ int main(int argc, char* argv[]) {
                 std::cout << call_rpc("getbalance", p).dump_canonical() << "\n";
                 return 0;
             }
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             Decimal total;
             for (const auto& e : entries) {
                 JsonObject p;
@@ -268,7 +487,7 @@ int main(int argc, char* argv[]) {
         }
 
         if (cmd == "sign-tx" && pos.size() >= 6) {
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             const WalletEntry* e = find_entry(entries, pos[1]);
             if (!e) { std::cerr << "Sender address/label not found in wallet\n"; return 1; }
             P2PTxQKH tx;
@@ -277,15 +496,22 @@ int main(int argc, char* argv[]) {
             tx.amount = Decimal::parse(pos[3]);
             tx.fee = Decimal::parse(pos[4]);
             tx.nonce = std::stoull(pos[5]);
-            tx.script = "76a91400";
+            const bool is_pq = is_pq_pubkey_hex(e->pubkey_hex);
+            tx.script = is_pq ? "76a91403" : "76a91400";
             tx.pubkey = e->pubkey_hex;
-            tx.sign(hex_to_bytes(e->privkey_hex));
+            int64_t leaf = -1;
+            if (is_pq) {
+                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex);
+                if (leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
+            }
+            tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), leaf);
+            if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
             std::cout << tx.canonical_json() << "\n";
             return 0;
         }
 
         if (cmd == "qr-create" && pos.size() >= 6) {
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             const WalletEntry* e = find_entry(entries, pos[1]);
             if (!e) { std::cerr << "Sender address/label not found in wallet\n"; return 1; }
             std::string to_qkh = pos[2];
@@ -298,9 +524,10 @@ int main(int argc, char* argv[]) {
             } else {
                 JsonObject bp;
                 bp["address"] = JsonValue(e->address);
+                JsonValue bresp = call_rpc("getbalance", bp);
+                const auto& bres = bresp.as_object().at("result").as_object();
                 nonce = static_cast<uint64_t>(
-                    call_rpc("getbalance", bp)
-                        .as_object().at("result").as_object().at("nonce").as_int());
+                    (bres.count("pending_nonce") ? bres.at("pending_nonce") : bres.at("nonce")).as_int());
             }
 
             P2PTxQKH tx;
@@ -311,7 +538,13 @@ int main(int argc, char* argv[]) {
             tx.nonce = nonce;
             tx.script = P2PTxQKH::QR_MUTUAL_SCRIPT;
             tx.pubkey = e->pubkey_hex;
-            tx.sign(hex_to_bytes(e->privkey_hex));
+            int64_t leaf = -1;
+            if (is_pq_pubkey_hex(e->pubkey_hex)) {
+                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex);
+                if (leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
+            }
+            tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), leaf);
+            if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
 
             std::string qr_payload = tx.to_qr_payload();
             QrMatrix qr = encode_qr_byte_mode(qr_payload);
@@ -330,11 +563,15 @@ int main(int argc, char* argv[]) {
         }
 
         if (cmd == "qr-read" && pos.size() >= 2) {
-            std::string payload = (pos[1].rfind("QPQR1:", 0) == 0)
+            std::string payload = (pos[1].rfind("QPQR1:", 0) == 0 || pos[1].rfind("QPQR-R:", 0) == 0)
                 ? pos[1]
                 : decode_qr_from_bmp(pos[1]);
             P2PTxQKH tx = P2PTxQKH::from_qr_payload(payload);
-            bool a_ok = default_signature_scheme().verify(tx.pubkey, tx.signing_payload_bytes(), tx.sig.substr(0, 64));
+            const bool payer_pq = is_pq_pubkey_hex(tx.pubkey);
+            const size_t a_sig_len = payer_pq ? QuantumHashSignatureScheme::SIG_HEX_LEN : 128;
+            bool a_ok = (tx.sig.size() >= a_sig_len) && (payer_pq
+                ? quantum_signature_scheme().verify(tx.pubkey, tx.signing_payload_bytes(), tx.sig.substr(0, a_sig_len))
+                : default_signature_scheme().verify(tx.pubkey, tx.signing_payload_bytes(), tx.sig.substr(0, a_sig_len)));
             bool both_ok = tx.verify_signature();
             std::cout << "QR Payment Decoded\n"
                       << "  From          : " << tx.from << "\n"
@@ -348,14 +585,20 @@ int main(int argc, char* argv[]) {
         }
 
         if (cmd == "qr-accept" && pos.size() >= 3) {
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             const WalletEntry* rec = find_entry(entries, pos[1]);
             if (!rec) { std::cerr << "Recipient address/label not found in wallet\n"; return 1; }
-            std::string payload = (pos[2].rfind("QPQR1:", 0) == 0)
+            std::string payload = (pos[2].rfind("QPQR1:", 0) == 0 || pos[2].rfind("QPQR-R:", 0) == 0)
                 ? pos[2]
                 : decode_qr_from_bmp(pos[2]);
             P2PTxQKH tx = P2PTxQKH::from_qr_payload(payload);
-            tx.counter_sign_recipient(hex_to_bytes(rec->privkey_hex), rec->pubkey_hex);
+            int64_t rec_leaf = -1;
+            if (is_pq_pubkey_hex(rec->pubkey_hex)) {
+                rec_leaf = next_wallet_unused_leaf(wallet_path, rec->pubkey_hex);
+                if (rec_leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for recipient key");
+            }
+            tx.counter_sign_recipient(hex_to_bytes(rec->privkey_hex), rec->pubkey_hex, default_signature_scheme(), rec_leaf);
+            if (rec_leaf >= 0) record_wallet_used_leaf(wallet_path, rec->pubkey_hex, static_cast<uint32_t>(rec_leaf));
 
             JsonObject sp;
             sp["tx"] = JsonValue(tx.to_json_object());
@@ -377,16 +620,17 @@ int main(int argc, char* argv[]) {
                 std::string from_qkh = derive_qkh_address(hex_to_bytes(pub_hex));
                 JsonObject bp;
                 bp["address"] = JsonValue(from_qkh);
+                JsonValue rbresp = RpcClient::call(r_host, r_port, "getbalance", bp, token);
+                const auto& rbres = rbresp.as_object().at("result").as_object();
                 uint64_t nonce = static_cast<uint64_t>(
-                    RpcClient::call(r_host, r_port, "getbalance", bp, token)
-                        .as_object().at("result").as_object().at("nonce").as_int());
+                    (rbres.count("pending_nonce") ? rbres.at("pending_nonce") : rbres.at("nonce")).as_int());
                 P2PTxQKH tx;
                 tx.from = from_qkh;
                 tx.to = pos[5];
                 tx.amount = Decimal::parse(pos[6]);
                 tx.fee = Decimal::parse(pos[7]);
                 tx.nonce = nonce;
-                tx.script = "76a91400";
+                tx.script = is_pq_pubkey_hex(pub_hex) ? "76a91403" : "76a91400";
                 tx.pubkey = pub_hex;
                 tx.sign(priv);
                 JsonObject sp;
@@ -400,7 +644,7 @@ int main(int argc, char* argv[]) {
                 return 0;
             }
 
-            auto entries = load_wallet(wallet_path);
+            auto entries = load_wallet(wallet_path, passphrase);
             const WalletEntry* e = find_entry(entries, pos[1]);
             if (!e) { std::cerr << "Sender address/label not found in wallet\n"; return 1; }
             std::string to_qkh = pos[2];
@@ -414,7 +658,8 @@ int main(int argc, char* argv[]) {
             bp["address"] = JsonValue(e->address);
             JsonValue bal_resp = call_rpc("getbalance", bp);
             const auto& bres = bal_resp.as_object().at("result").as_object();
-            uint64_t nonce = static_cast<uint64_t>(bres.at("nonce").as_int());
+            uint64_t nonce = static_cast<uint64_t>(
+                (bres.count("pending_nonce") ? bres.at("pending_nonce") : bres.at("nonce")).as_int());
 
             P2PTxQKH tx;
             tx.from = e->address;
@@ -422,9 +667,29 @@ int main(int argc, char* argv[]) {
             tx.amount = amount;
             tx.fee = fee;
             tx.nonce = nonce;
-            tx.script = "76a91400";
+            const bool is_pq = is_pq_pubkey_hex(e->pubkey_hex);
+            tx.script = is_pq ? "76a91403" : "76a91400";
             tx.pubkey = e->pubkey_hex;
-            tx.sign(hex_to_bytes(e->privkey_hex));
+            int64_t leaf = -1;
+            if (is_pq) {
+                std::set<uint32_t> chain_used;
+                try {
+                    JsonObject ap;
+                    ap["address"] = JsonValue(e->address);
+                    ap["limit"] = JsonValue(1);
+                    JsonValue ar = call_rpc("getaddresstxs", ap);
+                    const auto& ao = ar.as_object().at("result").as_object();
+                    if (ao.count("used_pq_leaves") && ao.at("used_pq_leaves").is_array()) {
+                        for (const auto& lv : ao.at("used_pq_leaves").as_array()) {
+                            if (lv.is_int() && lv.as_int() >= 0) chain_used.insert(static_cast<uint32_t>(lv.as_int()));
+                        }
+                    }
+                } catch (...) {}
+                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used);
+                if (leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
+            }
+            tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), leaf);
+            if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
 
             JsonObject sp;
             sp["tx"] = JsonValue(tx.to_json_object());

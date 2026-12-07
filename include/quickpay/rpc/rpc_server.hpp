@@ -6,8 +6,12 @@
 
 #include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace quickpay {
 
@@ -37,12 +41,21 @@ private:
     std::string auth_token_;
     bool mining_only_ = false;
 
+    struct Worker {
+        std::atomic<bool> done{false};
+        std::shared_ptr<std::atomic<uintptr_t>> abort_handle;
+        std::thread thread;
+    };
+
     TcpListener listener_;
     std::atomic<uint16_t> bound_port_{0};
     std::atomic<bool> running_{false};
     std::atomic<size_t> active_clients_{0};
     std::thread accept_thread_;
+    mutable std::mutex workers_mu_;
+    std::vector<std::shared_ptr<Worker>> workers_;
 
+    void reap_finished_workers_unlocked();
     void accept_loop();
     void handle_http_client(TcpStream client);
 };

@@ -38,7 +38,7 @@ target_include_directories(quickpay_core PUBLIC
 )
 
 if(WIN32)
-    target_link_libraries(quickpay_core PUBLIC ws2_32)
+    target_link_libraries(quickpay_core PUBLIC ws2_32 bcrypt)
 endif()
 
 add_executable(quickpay_demo src/app/demo_main.cpp)

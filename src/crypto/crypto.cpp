@@ -4,6 +4,18 @@
 #include <cstring>
 #include <stdexcept>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace quickpay {
 
 namespace {
@@ -235,6 +247,42 @@ std::vector<uint8_t> hex_to_bytes(const std::string& hex) {
         }
         out.push_back(static_cast<uint8_t>((hi << 4) | lo));
     }
+    return out;
+}
+
+std::vector<uint8_t> crypto_random_bytes(size_t count) {
+    std::vector<uint8_t> out(count);
+    if (count == 0) return out;
+#ifdef _WIN32
+    NTSTATUS st = BCryptGenRandom(
+        nullptr,
+        out.data(),
+        static_cast<ULONG>(out.size()),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (st != 0) {
+        throw std::runtime_error("OS CSPRNG (BCryptGenRandom) failed");
+    }
+#else
+    int fd = ::open("/dev/urandom", O_RDONLY);
+    if (fd < 0) {
+        throw std::runtime_error("Failed to open /dev/urandom for CSPRNG");
+    }
+    size_t got = 0;
+    while (got < count) {
+        ssize_t n = ::read(fd, out.data() + got, count - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            throw std::runtime_error("Failed reading from /dev/urandom");
+        }
+        if (n == 0) {
+            ::close(fd);
+            throw std::runtime_error("Unexpected EOF reading from /dev/urandom");
+        }
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+#endif
     return out;
 }
 
@@ -640,6 +688,18 @@ bool Ed25519SignatureScheme::verify(const std::string& pubkey_hex,
             return false;
         }
 
+        // Reject trivial small-order encodings (identity point 01 00..00 and all-zero 00..00)
+        bool rest_zero = true;
+        for (int i = 1; i < 32; ++i) {
+            if (a_bytes[i] != 0) {
+                rest_zero = false;
+                break;
+            }
+        }
+        if (rest_zero && (a_bytes[0] == 0x00 || a_bytes[0] == 0x01)) {
+            return false;
+        }
+
         std::vector<uint8_t> sig = hex_to_bytes(sig_hex);
         if (sig.size() != 64 || !sc_is_canonical(sig.data() + 32)) {
             return false;
@@ -795,7 +855,9 @@ std::string QuantumHashSignatureScheme::sign_with_leaf(const std::vector<uint8_t
     if (private_key.size() != 32) {
         throw std::invalid_argument("QuickPay PQ private key must be 32 bytes");
     }
-    leaf_idx %= static_cast<uint32_t>(LEAF_COUNT);
+    if (leaf_idx >= static_cast<uint32_t>(LEAF_COUNT)) {
+        throw std::out_of_range("WOTS+ leaf index out of bounds [0..127]; create a new quantum address");
+    }
     auto nibs = pq_message_nibbles(message);
     std::vector<Digest32> tree = pq_build_merkle_tree(private_key);
 

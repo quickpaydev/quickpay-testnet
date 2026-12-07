@@ -96,19 +96,27 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx, const QuickPayChain& chain) {
         return {false, id, "Stale transaction nonce (below confirmed nonce)"};
     }
 
+    if (max_size_ == 0) {
+        return {false, id, "Mempool is disabled (max_size == 0)"};
+    }
+
     double rate = (w > 0) ? static_cast<double>(tx.fee.raw()) / static_cast<double>(w) : 0.0;
 
-    auto& sender_map = by_sender_nonce_[tx.from];
-    auto conflict_it = sender_map.find(tx.nonce);
     std::string replaced_id;
     Decimal replaced_spend;
-    if (conflict_it != sender_map.end()) {
-        const Entry& old_entry = txs_by_id_.at(conflict_it->second);
-        if (tx.fee.raw() <= old_entry.tx.fee.raw() || rate < old_entry.fee_rate * 1.10) {
-            return {false, id, "Conflicting pending transaction for same sender nonce (RBF requires >=10% fee bump)"};
+    {
+        auto sit = by_sender_nonce_.find(tx.from);
+        if (sit != by_sender_nonce_.end()) {
+            auto conflict_it = sit->second.find(tx.nonce);
+            if (conflict_it != sit->second.end()) {
+                const Entry& old_entry = txs_by_id_.at(conflict_it->second);
+                if (tx.fee.raw() <= old_entry.tx.fee.raw() || rate < old_entry.fee_rate * 1.10) {
+                    return {false, id, "Conflicting pending transaction for same sender nonce (RBF requires >=10% fee bump)"};
+                }
+                replaced_id = conflict_it->second;
+                replaced_spend = old_entry.tx.amount + old_entry.tx.fee;
+            }
         }
-        replaced_id = conflict_it->second;
-        replaced_spend = old_entry.tx.amount + old_entry.tx.fee;
     }
 
     Decimal confirmed_bal = chain.balance_of(tx.from);
@@ -124,12 +132,17 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx, const QuickPayChain& chain) {
 
     if (!replaced_id.empty()) {
         txs_by_id_.erase(replaced_id);
+        auto sit = by_sender_nonce_.find(tx.from);
+        if (sit != by_sender_nonce_.end()) {
+            sit->second.erase(tx.nonce);
+            if (sit->second.empty()) by_sender_nonce_.erase(sit);
+        }
     } else if (txs_by_id_.size() >= max_size_) {
         evict_lowest_fee_rate();
     }
 
     txs_by_id_[id] = Entry{tx, id, w, rate};
-    sender_map[tx.nonce] = id;
+    by_sender_nonce_[tx.from][tx.nonce] = id;
     return {true, id, "OK"};
 }
 

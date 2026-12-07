@@ -6,6 +6,7 @@
 #include "quickpay/crypto/crypto.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <string>
@@ -50,7 +51,8 @@ public:
 
     ValidationResult validate_wire_block(const std::string& wire_bytes) const;
     ValidationResult submit_wire_block(const std::string& wire_bytes);
-    ValidationResult load_trusted_wire_block(const std::string& wire_bytes);
+    ValidationResult load_trusted_wire_block(const std::string& wire_bytes,
+                                             const std::string& expected_hash = "");
     ValidationResult submit_block(const Block& block);
 
     Block create_genesis(const std::string& miner,
@@ -88,10 +90,28 @@ public:
     uint32_t active_protocol_version() const;
 
 private:
+    struct Work128 {
+        uint64_t hi = 0;
+        uint64_t lo = 0;
+
+        static Work128 from_u64(uint64_t v) { return {0ULL, v}; }
+
+        Work128 operator+(uint64_t add) const {
+            uint64_t nlo = lo + add;
+            uint64_t carry = (nlo < lo) ? 1ULL : 0ULL;
+            return {hi + carry, nlo};
+        }
+
+        bool operator<=(const Work128& o) const {
+            return (hi < o.hi) || (hi == o.hi && lo <= o.lo);
+        }
+    };
+
     struct BlockEntry {
         Block block;
-        uint64_t cumulative_work = 0;
+        Work128 cumulative_work{};
         int64_t asert_diff_sec = 0;
+        uint64_t anchor1_ts = 0;
     };
 
     std::string network_version_;
@@ -102,6 +122,8 @@ private:
     std::vector<Block> blocks_;
     std::unordered_map<std::string, BlockEntry> block_index_;
     std::unordered_map<std::string, std::vector<Block>> orphans_by_parent_;
+    std::deque<std::string> orphan_fifo_;
+    std::deque<std::string> sidechain_fifo_;
     std::unordered_map<std::string, uint64_t> tx_height_index_;
     std::map<std::string, Decimal> balances_;
     std::map<std::string, uint64_t> nonces_;
@@ -110,6 +132,8 @@ private:
 
     static uint64_t block_work(const Block& b);
     int64_t compute_asert_diff_sec(const Block& block) const;
+    uint64_t compute_anchor1_ts(const Block& block) const;
+    void record_sidechain_block(const std::string& block_hash);
 
     ValidationResult validate_context_free(const Block& block,
                                            const std::string& seg1_tlv,

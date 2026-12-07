@@ -86,12 +86,7 @@ static bool gui_verify_priv_matches_pub(const std::vector<uint8_t>& priv, const 
 }
 
 static std::vector<uint8_t> gui_random_bytes(size_t count) {
-    std::random_device rd;
-    std::vector<uint8_t> out(count);
-    for (size_t i = 0; i < count; ++i) {
-        out[i] = static_cast<uint8_t>(rd() & 0xFF);
-    }
-    return out;
+    return crypto_random_bytes(count);
 }
 
 static std::vector<uint8_t> gui_random_privkey() {
@@ -895,8 +890,18 @@ private:
         for (uint32_t l : used) arr.emplace_back(static_cast<uint64_t>(l));
         root[pubkey_hex] = JsonValue(std::move(arr));
         try {
-            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-            if (ofs) ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+            std::string tmp = path + ".tmp";
+            {
+                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+                if (!ofs) return;
+                ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+            }
+            std::error_code ec;
+            fs::rename(tmp, path, ec);
+            if (ec) {
+                fs::remove(path, ec);
+                fs::rename(tmp, path, ec);
+            }
         } catch (...) {}
     }
 
@@ -925,8 +930,18 @@ private:
         for (uint32_t l : used) arr.emplace_back(static_cast<uint64_t>(l));
         root[pubkey_hex] = JsonValue(std::move(arr));
         try {
-            std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-            if (ofs) ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+            std::string tmp = path + ".tmp";
+            {
+                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+                if (!ofs) return;
+                ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+            }
+            std::error_code ec;
+            fs::rename(tmp, path, ec);
+            if (ec) {
+                fs::remove(path, ec);
+                fs::rename(tmp, path, ec);
+            }
         } catch (...) {}
     }
 
