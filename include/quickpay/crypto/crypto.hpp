@@ -26,6 +26,16 @@ std::string hash256_hex(const uint8_t* data, size_t len);
 std::string hash256_hex(const std::vector<uint8_t>& data);
 std::string hash256_hex(const std::string& utf8);
 
+struct Sha3Midstate {
+    uint64_t state[25] = {0};
+    uint8_t tail[136] = {0};
+    size_t tail_len = 0;
+};
+
+Sha3Midstate sha3_256_init_prefix(const uint8_t* prefix, size_t len);
+Digest32 hash256_from_midstate(const Sha3Midstate& mid, const uint8_t* suffix, size_t suffix_len);
+bool digest32_meets_diff_prefix(const Digest32& digest, const std::string& diff_prefix);
+
 std::string bytes_to_hex(const uint8_t* data, size_t len);
 std::string bytes_to_hex(const std::vector<uint8_t>& data);
 std::string bytes_to_hex(const Digest32& digest);

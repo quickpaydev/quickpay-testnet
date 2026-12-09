@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
 #include <iostream>
@@ -52,7 +53,7 @@ static int run_benchmark(IMinerBackend& backend, uint64_t batch_size, int rounds
     auto t0 = std::chrono::steady_clock::now();
     for (int r = 0; r < rounds; ++r) {
         MineAttemptResult res = backend.mine_batch(
-            prefix, suffix, "ffffffff", static_cast<uint64_t>(r) * batch_size, batch_size);
+            prefix, suffix, "0000000000000000", static_cast<uint64_t>(r) * batch_size, batch_size);
         total_hashes += res.hashes_computed;
     }
     double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -74,6 +75,7 @@ int main(int argc, char* argv[]) {
     bool force_cpu = false;
     bool benchmark = false;
     uint64_t batch_size = 1ULL << 20;
+    size_t cpu_threads = 1;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -86,19 +88,29 @@ int main(int argc, char* argv[]) {
         else if (arg == "--miner" && i + 1 < argc) miner_qkh = argv[++i];
         else if (arg == "--blocks" && i + 1 < argc) blocks_to_mine = std::stoi(argv[++i]);
         else if (arg == "--batch" && i + 1 < argc) batch_size = std::stoull(argv[++i]);
+        else if (arg == "--threads" && i + 1 < argc) cpu_threads = static_cast<size_t>(std::stoul(argv[++i]));
         else if (arg == "--gpu") force_gpu = true;
         else if (arg == "--cpu") force_cpu = true;
         else if (arg == "--benchmark") benchmark = true;
     }
+    if (rpc_token.empty()) {
+        if (const char* env_tok = std::getenv("QUICKPAY_RPC_TOKEN")) {
+            rpc_token = env_tok;
+        }
+    }
     if (miner_qkh.empty()) {
         miner_qkh = derive_qkh_address(std::vector<uint8_t>(33, 0x02), net.address_prefix_byte);
+        if (!benchmark) {
+            std::cerr << "[WARN] No --miner QKH specified; block rewards will go to default test address "
+                      << miner_qkh << "\n";
+        }
     }
 
     std::signal(SIGINT, on_miner_signal);
     std::signal(SIGTERM, on_miner_signal);
 
     auto cuda_backend = std::make_unique<CudaMinerBackend>();
-    auto cpu_backend = std::make_unique<CpuMinerBackend>();
+    auto cpu_backend = std::make_unique<CpuMinerBackend>(cpu_threads);
 
     IMinerBackend* backend = nullptr;
     if (force_gpu) {
@@ -196,7 +208,45 @@ int main(int argc, char* argv[]) {
         tmpl_blk.header.p2p_tx_list_hash = hash256_hex(serialize_p2p_txs_canonical(tmpl_blk.p2p_txs));
 
         double hs = 0.0;
-        Block mined = mine_block_with_backend(*backend, tmpl_blk, batch_size, &hs);
+        bool aborted_stale = false;
+        auto last_tip_check = std::chrono::steady_clock::now();
+        auto mined_opt = mine_block_with_backend_interruptible(
+            *backend,
+            tmpl_blk,
+            batch_size,
+            [&]() -> bool {
+                if (g_miner_stop.load()) return true;
+                auto now = std::chrono::steady_clock::now();
+                if (now - last_tip_check >= std::chrono::milliseconds(1500)) {
+                    last_tip_check = now;
+                    try {
+                        JsonValue info = RpcClient::call(rpc_host, rpc_port, "getblockchaininfo", {}, rpc_token);
+                        const auto& info_obj = info.as_object();
+                        if (info_obj.at("error").is_null() && info_obj.at("result").is_object()) {
+                            const auto& res_obj = info_obj.at("result").as_object();
+                            auto it_best = res_obj.find("bestblockhash");
+                            if (it_best != res_obj.end() && it_best->second.as_string() != prev_hash) {
+                                aborted_stale = true;
+                                return true;
+                            }
+                        }
+                    } catch (...) {
+                    }
+                }
+                return false;
+            },
+            &hs);
+
+        if (!mined_opt.has_value()) {
+            if (g_miner_stop.load()) break;
+            if (aborted_stale) {
+                std::cout << "[" << now_hms() << "] [STALE]  Network tip advanced past #" << (index - 1)
+                          << " (" << format_hashrate(hs) << "); fetching fresh template\n";
+                --b; // Do not consume --blocks quota on stale template abort
+            }
+            continue;
+        }
+        const Block& mined = *mined_opt;
 
         std::string wire = mined.serialize_wire();
         std::string wire_hex = bytes_to_hex(reinterpret_cast<const uint8_t*>(wire.data()), wire.size());

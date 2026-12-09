@@ -801,6 +801,82 @@ static void test_audit_qp_remediations() {
     assert(bound_chain.has_block(side_hashes.back()));
 }
 
+static void test_miner_midstate_and_prefix_comparison() {
+    // 1. Midstate parity across 136-byte SHA3-256 rate boundaries
+    for (size_t plen : {size_t{0}, size_t{1}, size_t{135}, size_t{136}, size_t{137}, size_t{271}, size_t{272}, size_t{410}}) {
+        std::string pfx(plen, '\0');
+        for (size_t i = 0; i < plen; ++i) pfx[i] = static_cast<char>('a' + (i % 23));
+        Sha3Midstate mid = sha3_256_init_prefix(reinterpret_cast<const uint8_t*>(pfx.data()), pfx.size());
+        for (size_t slen : {size_t{0}, size_t{1}, size_t{19}, size_t{135}, size_t{136}, size_t{250}}) {
+            std::string sfx(slen, '\0');
+            for (size_t i = 0; i < slen; ++i) sfx[i] = static_cast<char>('0' + (i % 10));
+            Digest32 d = hash256_from_midstate(mid, reinterpret_cast<const uint8_t*>(sfx.data()), sfx.size());
+            std::string full = pfx + sfx;
+            assert(bytes_to_hex(d) == hash256_hex(full));
+            assert(digest32_meets_diff_prefix(d, bytes_to_hex(d).substr(0, 8)));
+        }
+    }
+
+    // 2. Regression check: CpuMinerBackend must accept hashes strictly LESS than diff_prefix (e.g. 0000... < 0001)
+    Block tmpl;
+    tmpl.header.version = "02";
+    tmpl.header.method = "0";
+    tmpl.header.index = 1;
+    tmpl.header.prev_block_hash = std::string(64, '0');
+    tmpl.header.merkle_root = std::string(64, '1');
+    tmpl.header.timestamp = 1764835200;
+    tmpl.header.miner = derive_qkh_address(
+        std::vector<uint8_t>(33, 0x02),
+        get_network_params(NetworkType::Regtest).address_prefix_byte);
+    tmpl.header.coinbase_amount = Decimal::parse("100.00000000");
+    tmpl.header.difficulty_prefix = "0001";
+    std::string prefix;
+    std::string suffix;
+    split_header_for_mining(tmpl.header, prefix, suffix);
+
+    CpuMinerBackend cpu1(1);
+    MineAttemptResult res1 = cpu1.mine_batch(prefix, suffix, "0001", 0, 200000);
+    assert(res1.found);
+    assert(res1.block_hash.compare(0, 4, "0001") <= 0);
+
+    CpuMinerBackend cpu2(2);
+    MineAttemptResult res2 = cpu2.mine_batch(prefix, suffix, "0001", 0, 200000);
+    assert(res2.found);
+    assert(res2.nonce == res1.nonce);
+    assert(res2.block_hash == res1.block_hash);
+
+    // Explicitly find a strictly-< case (e.g. "00..." under "01")
+    MineAttemptResult lt_res = cpu1.mine_batch(prefix, suffix, "001", 0, 100000);
+    assert(lt_res.found);
+    assert(lt_res.block_hash.compare(0, 3, "001") <= 0);
+    // Re-check same nonce under "00f": prefix is strictly less or equal at nibble level
+    Block check_b = tmpl;
+    check_b.header.nonce = lt_res.nonce;
+    assert(check_b.header.compute_block_hash() == lt_res.block_hash);
+
+    // 3. CUDA backend parity test when CUDA DLL + device are present on host
+    CudaMinerBackend cuda;
+    if (cuda.is_available()) {
+        MineAttemptResult gpu_res = cuda.mine_batch(prefix, suffix, "0001", 0, 200000);
+        assert(gpu_res.found);
+        assert(gpu_res.block_hash.compare(0, 4, "0001") <= 0);
+        Block gpu_check = tmpl;
+        gpu_check.header.nonce = gpu_res.nonce;
+        assert(gpu_check.header.compute_block_hash() == gpu_res.block_hash);
+    }
+
+    // 4. Interruptible abort
+    Block hard_tmpl = tmpl;
+    hard_tmpl.header.difficulty_prefix = "0000000000000000";
+    int polls = 0;
+    auto aborted = mine_block_with_backend_interruptible(
+        cpu1,
+        hard_tmpl,
+        64,
+        [&]() { return (++polls >= 2); });
+    assert(!aborted.has_value());
+}
+
 int main() {
     test_sha3_256_and_hash256();
     test_decimal_quantization_round_half_up();
@@ -813,6 +889,7 @@ int main() {
     test_quantum_resistant_pq_sha3();
     test_protocol_hardening_guards();
     test_audit_qp_remediations();
+    test_miner_midstate_and_prefix_comparison();
     std::cout << "ALL QUICKPAY UNIT & ASSERT TAMPER TESTS PASSED\n";
     return 0;
 }

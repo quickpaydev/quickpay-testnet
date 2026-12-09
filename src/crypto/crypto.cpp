@@ -214,6 +214,100 @@ std::string hash256_hex(const std::string& utf8) {
     return bytes_to_hex(hash256(utf8));
 }
 
+Sha3Midstate sha3_256_init_prefix(const uint8_t* prefix, size_t len) {
+    constexpr size_t rate_bytes = 136;
+    Sha3Midstate mid{};
+    size_t offset = 0;
+    while (offset + rate_bytes <= len) {
+        for (size_t i = 0; i < rate_bytes / 8; ++i) {
+            mid.state[i] ^= load_le64(prefix + offset + i * 8);
+        }
+        keccak_f1600(mid.state);
+        offset += rate_bytes;
+    }
+    mid.tail_len = len - offset;
+    if (mid.tail_len > 0) {
+        std::memcpy(mid.tail, prefix + offset, mid.tail_len);
+    }
+    return mid;
+}
+
+Digest32 hash256_from_midstate(const Sha3Midstate& mid, const uint8_t* suffix, size_t suffix_len) {
+    constexpr size_t rate_bytes = 136;
+    uint64_t state[25];
+    std::memcpy(state, mid.state, sizeof(state));
+
+    uint8_t block[rate_bytes];
+    if (mid.tail_len > 0) {
+        std::memcpy(block, mid.tail, mid.tail_len);
+    }
+
+    size_t block_fill = mid.tail_len;
+    size_t off = 0;
+    if (block_fill + suffix_len >= rate_bytes) {
+        const size_t first_copy = rate_bytes - block_fill;
+        if (first_copy > 0) {
+            std::memcpy(block + block_fill, suffix, first_copy);
+        }
+        for (size_t i = 0; i < rate_bytes / 8; ++i) {
+            state[i] ^= load_le64(block + i * 8);
+        }
+        keccak_f1600(state);
+        off = first_copy;
+        block_fill = 0;
+
+        while (off + rate_bytes <= suffix_len) {
+            for (size_t i = 0; i < rate_bytes / 8; ++i) {
+                state[i] ^= load_le64(suffix + off + i * 8);
+            }
+            keccak_f1600(state);
+            off += rate_bytes;
+        }
+    }
+
+    const size_t tail_suffix = suffix_len - off;
+    if (tail_suffix > 0) {
+        std::memcpy(block + block_fill, suffix + off, tail_suffix);
+    }
+    const size_t rem = block_fill + tail_suffix;
+    if (rem < rate_bytes) {
+        std::memset(block + rem, 0, rate_bytes - rem);
+    }
+    block[rem] ^= 0x06;
+    block[rate_bytes - 1] ^= 0x80;
+
+    for (size_t i = 0; i < rate_bytes / 8; ++i) {
+        state[i] ^= load_le64(block + i * 8);
+    }
+    keccak_f1600(state);
+
+    Digest32 first{};
+    for (size_t i = 0; i < 4; ++i) {
+        store_le64(first.data() + i * 8, state[i]);
+    }
+    return sha3_256(first.data(), first.size());
+}
+
+bool digest32_meets_diff_prefix(const Digest32& digest, const std::string& diff_prefix) {
+    const size_t limit = diff_prefix.size() < 64 ? diff_prefix.size() : 64;
+    for (size_t i = 0; i < limit; ++i) {
+        const char tc = diff_prefix[i];
+        int tgt_nib = -1;
+        if (tc >= '0' && tc <= '9') {
+            tgt_nib = tc - '0';
+        } else if (tc >= 'a' && tc <= 'f') {
+            tgt_nib = tc - 'a' + 10;
+        } else {
+            return bytes_to_hex(digest).compare(0, diff_prefix.size(), diff_prefix) <= 0;
+        }
+        const uint8_t byte_val = digest[i >> 1];
+        const int cand_nib = (i & 1) == 0 ? (byte_val >> 4) : (byte_val & 0x0F);
+        if (cand_nib < tgt_nib) return true;
+        if (cand_nib > tgt_nib) return false;
+    }
+    return true;
+}
+
 std::string bytes_to_hex(const uint8_t* data, size_t len) {
     static constexpr char HEX_CHARS[] = "0123456789abcdef";
     std::string out;

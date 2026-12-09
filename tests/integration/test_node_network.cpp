@@ -733,25 +733,98 @@ static void test_audit_integration_hardening() {
     fs::remove_all(dir);
 }
 
+static void test_mining_pool_cache_and_interruptible_solo_mine() {
+    fs::path dir = fs::temp_directory_path() / "qp_test_pool_miner";
+    fs::remove_all(dir);
+
+    NetworkParams net = get_network_params(NetworkType::Regtest);
+    std::string pool_qkh = derive_qkh_address(std::vector<uint8_t>(33, 0x02), net.address_prefix_byte);
+    std::string worker_qkh = derive_qkh_address(std::vector<uint8_t>(33, 0x03), net.address_prefix_byte);
+
+    NodeConfig cfg;
+    cfg.network = NetworkType::Regtest;
+    cfg.data_dir = dir.string();
+    cfg.p2p_port = 0;
+    cfg.miner = pool_qkh;
+    cfg.enable_mining = false;
+
+    QuickPayNode node(cfg);
+    node.create_genesis(pool_qkh, Decimal::parse(net.default_reward));
+
+    PoolConfig pcfg;
+    pcfg.mode = PoolMode::Public;
+    pcfg.pool_qkh = pool_qkh;
+    pcfg.share_diff_prefix = "0";
+    pcfg.nonce_lease_size = 50;
+    MiningPool pool(node, pcfg);
+
+    PoolWorkLease first_lease = pool.assign_work(worker_qkh);
+    for (int i = 0; i < 2050; ++i) {
+        pool.assign_work(worker_qkh);
+    }
+    PoolWorkLease active_lease = pool.assign_work(worker_qkh);
+
+    // Oldest lease must be evicted in O(1) once active leases hit MAX_ACTIVE_LEASES (2048)
+    ShareResult evicted_sr = pool.submit_share(worker_qkh, first_lease.work_id, first_lease.nonce_start);
+    assert(!evicted_sr.accepted);
+    assert(evicted_sr.reason.find("Stale") != std::string::npos);
+
+    // Find a valid share nonce within active_lease range using BlockHeader
+    uint64_t valid_nonce = active_lease.nonce_start;
+    bool found_share = false;
+    for (uint64_t n = active_lease.nonce_start; n <= active_lease.nonce_end; ++n) {
+        BlockHeader h = active_lease.block_template.header;
+        h.nonce = n;
+        if (h.compute_block_hash().compare(0, active_lease.share_diff_prefix.size(), active_lease.share_diff_prefix) <= 0) {
+            valid_nonce = n;
+            found_share = true;
+            break;
+        }
+    }
+    if (found_share) {
+        ShareResult ok_sr = pool.submit_share(worker_qkh, active_lease.work_id, valid_nonce);
+        assert(ok_sr.accepted);
+        ShareResult dup_sr = pool.submit_share(worker_qkh, active_lease.work_id, valid_nonce);
+        assert(!dup_sr.accepted);
+        assert(dup_sr.reason.find("Duplicate") != std::string::npos);
+    }
+
+    // Verify solo mining node stops promptly without hanging in Block::mine
+    node.stop();
+    cfg.enable_mining = true;
+    QuickPayNode solo_node(cfg);
+    solo_node.start();
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    auto stop_t0 = std::chrono::steady_clock::now();
+    solo_node.stop();
+    auto solo_stop_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - stop_t0).count();
+    assert(solo_stop_ms < 1500);
+
+    fs::remove_all(dir);
+}
+
 int main() {
-    std::cout << "[1/9] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
+    std::cout << "[1/10] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
     test_multi_node_sync_mempool_and_rpc();
-    std::cout << "[2/9] test_fork_resolution_and_chain_reorg\n" << std::flush;
+    std::cout << "[2/10] test_fork_resolution_and_chain_reorg\n" << std::flush;
     test_fork_resolution_and_chain_reorg();
-    std::cout << "[3/9] test_security_and_weaknesses\n" << std::flush;
+    std::cout << "[3/10] test_security_and_weaknesses\n" << std::flush;
     test_security_and_weaknesses();
-    std::cout << "[4/9] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
+    std::cout << "[4/10] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
     test_risk_tiers_auth_storage_ping_and_pool();
-    std::cout << "[5/9] test_pipelined_ibd_over_64_blocks\n" << std::flush;
+    std::cout << "[5/10] test_pipelined_ibd_over_64_blocks\n" << std::flush;
     test_pipelined_ibd_over_64_blocks();
-    std::cout << "[6/9] test_seed_shutdown_peer_continuity\n" << std::flush;
+    std::cout << "[6/10] test_seed_shutdown_peer_continuity\n" << std::flush;
     test_seed_shutdown_peer_continuity();
-    std::cout << "[7/9] test_mempool_sync_on_handshake\n" << std::flush;
+    std::cout << "[7/10] test_mempool_sync_on_handshake\n" << std::flush;
     test_mempool_sync_on_handshake();
-    std::cout << "[8/9] test_p2p_dos_and_pool_hardening\n" << std::flush;
+    std::cout << "[8/10] test_p2p_dos_and_pool_hardening\n" << std::flush;
     test_p2p_dos_and_pool_hardening();
-    std::cout << "[9/9] test_audit_integration_hardening\n" << std::flush;
+    std::cout << "[9/10] test_audit_integration_hardening\n" << std::flush;
     test_audit_integration_hardening();
+    std::cout << "[10/10] test_mining_pool_cache_and_interruptible_solo_mine\n" << std::flush;
+    test_mining_pool_cache_and_interruptible_solo_mine();
     std::cout << "ALL MULTI-NODE, RPC, REORG & SECURITY TESTS PASSED\n";
     return 0;
 }

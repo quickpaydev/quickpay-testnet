@@ -3,6 +3,8 @@
 #include "quickpay/chain/block.hpp"
 
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
 
 namespace quickpay {
@@ -29,14 +31,22 @@ public:
 
 class CpuMinerBackend final : public IMinerBackend {
 public:
+    explicit CpuMinerBackend(size_t threads = 1);
+
+    void set_threads(size_t threads);
+    size_t threads() const { return threads_; }
+
     std::string name() const override { return "CPU-SHA3-256"; }
     bool is_available() const override { return true; }
-    std::string device_info() const override { return "Host CPU"; }
+    std::string device_info() const override;
     MineAttemptResult mine_batch(const std::string& header_prefix,
                                  const std::string& header_suffix,
                                  const std::string& diff_prefix,
                                  uint64_t start_nonce,
                                  uint64_t batch_size) override;
+
+private:
+    size_t threads_ = 1;
 };
 
 class CudaMinerBackend final : public IMinerBackend {
@@ -76,6 +86,13 @@ Block mine_block_with_backend(IMinerBackend& backend,
                               const Block& template_block,
                               uint64_t batch_size,
                               double* out_hashrate_hs = nullptr);
+
+std::optional<Block> mine_block_with_backend_interruptible(
+    IMinerBackend& backend,
+    const Block& template_block,
+    uint64_t batch_size,
+    const std::function<bool()>& should_abort,
+    double* out_hashrate_hs = nullptr);
 
 std::string format_hashrate(double hashes_per_sec);
 

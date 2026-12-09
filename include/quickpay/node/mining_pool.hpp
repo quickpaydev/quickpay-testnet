@@ -5,6 +5,7 @@
 #include "quickpay/node/node.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <set>
@@ -74,7 +75,26 @@ private:
     uint64_t next_nonce_cursor_ = 0;
     std::string current_prev_hash_;
     std::unordered_map<uint64_t, PoolWorkLease> active_leases_;
-    std::unordered_set<std::string> seen_shares_;
+    std::deque<uint64_t> lease_fifo_;
+
+    struct ShareKey {
+        uint64_t work_id = 0;
+        uint64_t nonce = 0;
+        bool operator==(const ShareKey& o) const {
+            return work_id == o.work_id && nonce == o.nonce;
+        }
+    };
+    struct ShareKeyHash {
+        size_t operator()(const ShareKey& k) const noexcept {
+            uint64_t h = k.work_id * 11400714819323198485ULL;
+            h ^= (k.nonce + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+            return static_cast<size_t>(h);
+        }
+    };
+    std::unordered_set<ShareKey, ShareKeyHash> seen_shares_;
+
+    bool cached_template_valid_ = false;
+    Block cached_block_;
     std::map<std::string, uint64_t> shares_by_worker_;
     uint64_t total_shares_ = 0;
     uint64_t blocks_found_ = 0;

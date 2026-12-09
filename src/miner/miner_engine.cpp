@@ -8,11 +8,16 @@
 #include <windows.h>
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <iomanip>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 namespace quickpay {
 
@@ -31,27 +36,129 @@ void split_header_for_mining(const BlockHeader& header,
     out_suffix = full.substr(pos + 10);
 }
 
+CpuMinerBackend::CpuMinerBackend(size_t threads) {
+    set_threads(threads);
+}
+
+void CpuMinerBackend::set_threads(size_t threads) {
+    if (threads == 0) {
+        unsigned hc = std::thread::hardware_concurrency();
+        threads_ = (hc > 1) ? static_cast<size_t>(hc - 1) : 1;
+    } else {
+        threads_ = threads;
+    }
+    if (threads_ == 0) threads_ = 1;
+}
+
+std::string CpuMinerBackend::device_info() const {
+    return "Host CPU (" + std::to_string(threads_) + (threads_ == 1 ? " thread)" : " threads)");
+}
+
 MineAttemptResult CpuMinerBackend::mine_batch(const std::string& header_prefix,
                                               const std::string& header_suffix,
                                               const std::string& diff_prefix,
                                               uint64_t start_nonce,
                                               uint64_t batch_size) {
     MineAttemptResult res;
-    std::string buf;
-    buf.reserve(header_prefix.size() + 24 + header_suffix.size());
-    for (uint64_t i = 0; i < batch_size; ++i) {
-        uint64_t n = start_nonce + i;
-        buf.clear();
-        buf.append(header_prefix);
-        buf.append(std::to_string(n));
-        buf.append(header_suffix);
-        std::string h = hash256_hex(buf);
-        ++res.hashes_computed;
-        if (h.compare(0, diff_prefix.size(), diff_prefix) == 0) {
+    if (batch_size == 0) return res;
+
+    const Sha3Midstate mid = sha3_256_init_prefix(
+        reinterpret_cast<const uint8_t*>(header_prefix.data()),
+        header_prefix.size());
+
+    const size_t suffix_len = header_suffix.size();
+    const size_t workers = (threads_ > 1 && batch_size >= threads_ * 256ULL)
+                               ? (std::min)(threads_, static_cast<size_t>(batch_size))
+                               : 1;
+
+    if (workers == 1) {
+        std::vector<uint8_t> tail_buf(20 + suffix_len);
+        if (suffix_len > 0) {
+            std::memcpy(tail_buf.data() + 20, header_suffix.data(), suffix_len);
+        }
+
+        for (uint64_t i = 0; i < batch_size; ++i) {
+            const uint64_t n = start_nonce + i;
+            size_t start = 20;
+            uint64_t v = n;
+            do {
+                tail_buf[--start] = static_cast<uint8_t>('0' + (v % 10));
+                v /= 10;
+            } while (v > 0);
+            const Digest32 d = hash256_from_midstate(
+                mid, tail_buf.data() + start, (20 - start) + suffix_len);
+            ++res.hashes_computed;
+            if (digest32_meets_diff_prefix(d, diff_prefix)) {
+                res.found = true;
+                res.nonce = n;
+                res.block_hash = bytes_to_hex(d);
+                return res;
+            }
+        }
+        return res;
+    }
+
+    std::atomic<bool> found{false};
+    std::atomic<uint64_t> total_hashes{0};
+    struct WorkerOut {
+        bool hit = false;
+        uint64_t nonce = 0;
+        Digest32 digest{};
+    };
+    std::vector<WorkerOut> outs(workers);
+    std::vector<std::thread> pool;
+    pool.reserve(workers - 1);
+
+    auto run_worker = [&](size_t tid, uint64_t offset, uint64_t count) {
+        std::vector<uint8_t> tail_buf(20 + suffix_len);
+        if (suffix_len > 0) {
+            std::memcpy(tail_buf.data() + 20, header_suffix.data(), suffix_len);
+        }
+        uint64_t local_hashes = 0;
+        for (uint64_t j = 0; j < count; ++j) {
+            if ((j & 255ULL) == 0 && found.load(std::memory_order_relaxed)) {
+                break;
+            }
+            const uint64_t n = start_nonce + offset + j;
+            size_t start = 20;
+            uint64_t v = n;
+            do {
+                tail_buf[--start] = static_cast<uint8_t>('0' + (v % 10));
+                v /= 10;
+            } while (v > 0);
+            const Digest32 d = hash256_from_midstate(
+                mid, tail_buf.data() + start, (20 - start) + suffix_len);
+            ++local_hashes;
+            if (digest32_meets_diff_prefix(d, diff_prefix)) {
+                found.store(true, std::memory_order_relaxed);
+                outs[tid].hit = true;
+                outs[tid].nonce = n;
+                outs[tid].digest = d;
+                break;
+            }
+        }
+        total_hashes.fetch_add(local_hashes, std::memory_order_relaxed);
+    };
+
+    const uint64_t chunk = batch_size / workers;
+    const uint64_t rem = batch_size % workers;
+    uint64_t cursor = 0;
+    for (size_t t = 0; t + 1 < workers; ++t) {
+        const uint64_t count = chunk + (t < rem ? 1ULL : 0ULL);
+        pool.emplace_back(run_worker, t, cursor, count);
+        cursor += count;
+    }
+    run_worker(workers - 1, cursor, batch_size - cursor);
+    for (auto& th : pool) {
+        th.join();
+    }
+
+    res.hashes_computed = total_hashes.load(std::memory_order_relaxed);
+    for (const auto& o : outs) {
+        if (o.hit && (!res.found || o.nonce < res.nonce)) {
             res.found = true;
-            res.nonce = n;
-            res.block_hash = std::move(h);
-            return res;
+            res.nonce = o.nonce;
+            res.block_hash = bytes_to_hex(o.digest);
         }
     }
     return res;
@@ -145,6 +252,20 @@ Block mine_block_with_backend(IMinerBackend& backend,
                               const Block& template_block,
                               uint64_t batch_size,
                               double* out_hashrate_hs) {
+    auto mined = mine_block_with_backend_interruptible(
+        backend, template_block, batch_size, {}, out_hashrate_hs);
+    if (!mined.has_value()) {
+        throw std::runtime_error("Mining aborted before finding block");
+    }
+    return *mined;
+}
+
+std::optional<Block> mine_block_with_backend_interruptible(
+    IMinerBackend& backend,
+    const Block& template_block,
+    uint64_t batch_size,
+    const std::function<bool()>& should_abort,
+    double* out_hashrate_hs) {
     std::string prefix;
     std::string suffix;
     split_header_for_mining(template_block.header, prefix, suffix);
@@ -154,6 +275,14 @@ Block mine_block_with_backend(IMinerBackend& backend,
     uint64_t cursor = 0;
 
     while (true) {
+        if (should_abort && should_abort()) {
+            if (out_hashrate_hs) {
+                double sec = std::chrono::duration<double>(
+                    std::chrono::steady_clock::now() - t0).count();
+                *out_hashrate_hs = (sec > 0.0) ? (static_cast<double>(total_hashes) / sec) : 0.0;
+            }
+            return std::nullopt;
+        }
         MineAttemptResult attempt = backend.mine_batch(
             prefix, suffix, template_block.header.difficulty_prefix, cursor, batch_size);
         total_hashes += attempt.hashes_computed;

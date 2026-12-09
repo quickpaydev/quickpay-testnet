@@ -7,6 +7,20 @@
 
 namespace quickpay {
 
+namespace {
+
+bool tx_lists_match(const std::vector<P2PTxQKH>& a, const std::vector<P2PTxQKH>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (a[i].nonce != b[i].nonce || a[i].from != b[i].from || a[i].sig != b[i].sig) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 MiningPool::MiningPool(QuickPayNode& node, PoolConfig config)
     : node_(node), config_(std::move(config)) {
     if (!is_valid_qkh_address_for_network(config_.pool_qkh, node_.network_params().version_tag)) {
@@ -33,26 +47,6 @@ bool MiningPool::is_authorized_unlocked(const std::string& worker_qkh, const std
 PoolWorkLease MiningPool::assign_work(const std::string& worker_qkh, const std::string& token) {
     BlockTemplate tmpl = node_.get_block_template();
 
-    Decimal total_fees;
-    for (const auto& tx : tmpl.p2p_txs) {
-        total_fees += tx.fee;
-    }
-
-    Block b;
-    b.p2p_txs = tmpl.p2p_txs;
-    b.header.version = tmpl.version;
-    b.header.method = tmpl.p2p_txs.empty() ? "0" : "1";
-    b.header.index = tmpl.index;
-    b.header.prev_block_hash = tmpl.prev_block_hash;
-    b.header.merkle_root = compute_commitment_merkle_root(
-        tmpl.index, config_.pool_qkh, tmpl.coinbase_amount, total_fees, tmpl.p2p_txs);
-    b.header.timestamp = tmpl.timestamp;
-    b.header.miner = config_.pool_qkh;
-    b.header.coinbase_amount = tmpl.coinbase_amount;
-    b.header.difficulty_prefix = tmpl.difficulty_prefix;
-    b.header.p2p_tx_count = tmpl.p2p_txs.size();
-    b.header.p2p_tx_list_hash = hash256_hex(serialize_p2p_txs_canonical(tmpl.p2p_txs));
-
     std::lock_guard<std::mutex> lk(mu_);
     if (!is_authorized_unlocked(worker_qkh, token)) {
         throw std::runtime_error("Worker not authorized for this pool");
@@ -62,15 +56,46 @@ PoolWorkLease MiningPool::assign_work(const std::string& worker_qkh, const std::
         current_prev_hash_ = tmpl.prev_block_hash;
         next_nonce_cursor_ = 0;
         active_leases_.clear();
+        lease_fifo_.clear();
         seen_shares_.clear();
+        cached_template_valid_ = false;
     }
 
-    constexpr size_t MAX_ACTIVE_LEASES = 2048;
-    while (active_leases_.size() >= MAX_ACTIVE_LEASES) {
-        uint64_t oldest_id = active_leases_.begin()->first;
-        for (const auto& kv : active_leases_) {
-            if (kv.first < oldest_id) oldest_id = kv.first;
+    if (!cached_template_valid_ ||
+        cached_block_.header.index != tmpl.index ||
+        cached_block_.header.prev_block_hash != tmpl.prev_block_hash ||
+        cached_block_.header.difficulty_prefix != tmpl.difficulty_prefix ||
+        cached_block_.header.coinbase_amount != tmpl.coinbase_amount ||
+        !tx_lists_match(tmpl.p2p_txs, cached_block_.p2p_txs)) {
+        Decimal total_fees;
+        for (const auto& tx : tmpl.p2p_txs) {
+            total_fees += tx.fee;
         }
+        Block fresh;
+        fresh.p2p_txs = tmpl.p2p_txs;
+        fresh.header.version = tmpl.version;
+        fresh.header.method = tmpl.p2p_txs.empty() ? "0" : "1";
+        fresh.header.index = tmpl.index;
+        fresh.header.prev_block_hash = tmpl.prev_block_hash;
+        fresh.header.merkle_root = compute_commitment_merkle_root(
+            tmpl.index, config_.pool_qkh, tmpl.coinbase_amount, total_fees, tmpl.p2p_txs);
+        fresh.header.timestamp = tmpl.timestamp;
+        fresh.header.miner = config_.pool_qkh;
+        fresh.header.coinbase_amount = tmpl.coinbase_amount;
+        fresh.header.difficulty_prefix = tmpl.difficulty_prefix;
+        fresh.header.p2p_tx_count = tmpl.p2p_txs.size();
+        fresh.header.p2p_tx_list_hash = hash256_hex(serialize_p2p_txs_canonical(tmpl.p2p_txs));
+        cached_block_ = std::move(fresh);
+        cached_template_valid_ = true;
+    }
+
+    Block b = cached_block_;
+    b.header.timestamp = tmpl.timestamp;
+
+    constexpr size_t MAX_ACTIVE_LEASES = 2048;
+    while (active_leases_.size() >= MAX_ACTIVE_LEASES && !lease_fifo_.empty()) {
+        uint64_t oldest_id = lease_fifo_.front();
+        lease_fifo_.pop_front();
         active_leases_.erase(oldest_id);
     }
 
@@ -88,6 +113,7 @@ PoolWorkLease MiningPool::assign_work(const std::string& worker_qkh, const std::
     lease.nonce_end = end_n;
 
     active_leases_[wid] = lease;
+    lease_fifo_.push_back(wid);
     return lease;
 }
 
@@ -113,8 +139,7 @@ ShareResult MiningPool::submit_share(const std::string& worker_qkh,
         if (nonce < lease.nonce_start || nonce > lease.nonce_end) {
             return {false, false, "", "Nonce outside assigned lease range"};
         }
-        std::string share_key = std::to_string(work_id) + ":" + std::to_string(nonce);
-        if (!seen_shares_.insert(share_key).second) {
+        if (!seen_shares_.insert(ShareKey{work_id, nonce}).second) {
             return {false, false, "", "Duplicate share"};
         }
         candidate = lease.block_template;
@@ -122,8 +147,10 @@ ShareResult MiningPool::submit_share(const std::string& worker_qkh,
     }
 
     candidate.header.nonce = nonce;
-    std::string h = candidate.header.compute_block_hash();
-    if (h.size() < share_diff.size() || h.compare(0, share_diff.size(), share_diff) > 0) {
+    const std::string hdr_json = candidate.header.canonical_header_json();
+    const Digest32 d = hash256(hdr_json);
+    const std::string h = bytes_to_hex(d);
+    if (!digest32_meets_diff_prefix(d, share_diff)) {
         return {false, false, h, "Share does not meet share difficulty"};
     }
 
@@ -134,7 +161,10 @@ ShareResult MiningPool::submit_share(const std::string& worker_qkh,
     }
 
     const std::string& net_diff = candidate.header.difficulty_prefix;
-    if (h.size() >= net_diff.size() && h.compare(0, net_diff.size(), net_diff) <= 0) {
+    if (digest32_meets_diff_prefix(d, net_diff)) {
+        if (node_.get_status().tip_hash != candidate.header.prev_block_hash) {
+            return {true, false, h, "Valid share; stale block height (tip already advanced)"};
+        }
         candidate.header.block_hash = h;
         ValidationResult vr = node_.submit_wire_block(candidate.serialize_wire());
         if (vr.valid) {

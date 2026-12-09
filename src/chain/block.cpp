@@ -5,6 +5,7 @@
 #include "quickpay/chain/merkle.hpp"
 
 #include <cctype>
+#include <cstring>
 #include <stdexcept>
 
 namespace quickpay {
@@ -209,12 +210,42 @@ Block Block::mine(const std::string& version,
     b.header.p2p_tx_count = p2p_txs.size();
     b.header.p2p_tx_list_hash = hash256_hex(seg2);
 
-    for (uint64_t n = 0;; ++n) {
-        b.header.nonce = n;
-        std::string candidate = b.header.compute_block_hash();
-        if (candidate.compare(0, difficulty_prefix.size(), difficulty_prefix) <= 0) {
-            b.header.block_hash = std::move(candidate);
-            break;
+    b.header.nonce = 0;
+    const std::string base_json = b.header.canonical_header_json();
+    const size_t nonce_pos = base_json.find("\"nonce\":\"0\"");
+    if (nonce_pos == std::string::npos) {
+        for (uint64_t n = 0;; ++n) {
+            b.header.nonce = n;
+            std::string candidate = b.header.compute_block_hash();
+            if (candidate.compare(0, difficulty_prefix.size(), difficulty_prefix) <= 0) {
+                b.header.block_hash = std::move(candidate);
+                break;
+            }
+        }
+    } else {
+        const std::string header_prefix = base_json.substr(0, nonce_pos + 9);
+        const std::string header_suffix = base_json.substr(nonce_pos + 10);
+        const Sha3Midstate mid = sha3_256_init_prefix(
+            reinterpret_cast<const uint8_t*>(header_prefix.data()),
+            header_prefix.size());
+
+        std::vector<uint8_t> tail_buf(20 + header_suffix.size());
+        std::memcpy(tail_buf.data() + 20, header_suffix.data(), header_suffix.size());
+
+        for (uint64_t n = 0;; ++n) {
+            size_t start = 20;
+            uint64_t v = n;
+            do {
+                tail_buf[--start] = static_cast<uint8_t>('0' + (v % 10));
+                v /= 10;
+            } while (v > 0);
+            const Digest32 d = hash256_from_midstate(
+                mid, tail_buf.data() + start, (20 - start) + header_suffix.size());
+            if (digest32_meets_diff_prefix(d, difficulty_prefix)) {
+                b.header.nonce = n;
+                b.header.block_hash = bytes_to_hex(d);
+                break;
+            }
         }
     }
 

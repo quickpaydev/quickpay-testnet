@@ -1,5 +1,7 @@
 #include "quickpay/node/node.hpp"
+#include "quickpay/chain/merkle.hpp"
 #include "quickpay/core/json_canonical.hpp"
+#include "quickpay/miner/miner_engine.hpp"
 
 #include <chrono>
 #include <ctime>
@@ -536,7 +538,42 @@ void QuickPayNode::mining_loop() {
             if (!has_genesis) {
                 create_genesis(config_.miner, Decimal::parse(net_params_.default_reward));
             } else {
-                mine_one_block(config_.miner);
+                BlockTemplate tmpl = get_block_template();
+                Decimal total_fees;
+                for (const auto& tx : tmpl.p2p_txs) {
+                    total_fees += tx.fee;
+                }
+                Block tmpl_blk;
+                tmpl_blk.p2p_txs = tmpl.p2p_txs;
+                tmpl_blk.header.version = tmpl.version;
+                tmpl_blk.header.method = tmpl.p2p_txs.empty() ? "0" : "1";
+                tmpl_blk.header.index = tmpl.index;
+                tmpl_blk.header.prev_block_hash = tmpl.prev_block_hash;
+                tmpl_blk.header.merkle_root = compute_commitment_merkle_root(
+                    tmpl.index, config_.miner, tmpl.coinbase_amount, total_fees, tmpl.p2p_txs);
+                tmpl_blk.header.timestamp = tmpl.timestamp;
+                tmpl_blk.header.miner = config_.miner;
+                tmpl_blk.header.coinbase_amount = tmpl.coinbase_amount;
+                tmpl_blk.header.difficulty_prefix = tmpl.difficulty_prefix;
+                tmpl_blk.header.p2p_tx_count = tmpl.p2p_txs.size();
+                tmpl_blk.header.p2p_tx_list_hash =
+                    hash256_hex(serialize_p2p_txs_canonical(tmpl.p2p_txs));
+
+                CpuMinerBackend backend(1);
+                auto mined = mine_block_with_backend_interruptible(
+                    backend,
+                    tmpl_blk,
+                    10000,
+                    [&]() -> bool {
+                        if (!running_.load()) return true;
+                        if (is_syncing()) return true;
+                        std::lock_guard<std::mutex> lk(state_mu_);
+                        return chain_.empty() ||
+                               chain_.tip().header.block_hash != tmpl.prev_block_hash;
+                    });
+                if (mined.has_value() && running_.load()) {
+                    submit_wire_block(mined->serialize_wire());
+                }
             }
         } catch (...) {
 
