@@ -169,15 +169,7 @@ private:
     std::deque<std::string> orphan_fifo_;
     std::deque<std::string> sidechain_fifo_;
     std::unordered_map<std::string, uint64_t> tx_height_index_;
-    std::unordered_map<std::string, std::array<uint64_t, 2>> used_pq_leaves_;
-    std::map<std::string, uint64_t> pq_epochs_;
-    std::map<std::string, std::string> active_pq_pubkeys_;
-    std::unordered_set<std::string> retired_pq_pubkeys_;
-    std::unordered_set<std::string> used_qpl_ref_txids_;
-    std::unordered_map<std::string, std::pair<std::string, std::string>> tx_parties_;
-    std::map<std::string, Decimal> balances_;
-    std::map<std::string, uint64_t> nonces_;
-    std::vector<ImmatureReward> immature_rewards_;
+    ChainExecState exec_state_;
     std::map<uint64_t, std::string> checkpoints_;
 
     static Work128 block_work(const Block& b);

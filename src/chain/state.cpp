@@ -34,13 +34,13 @@ const Block& QuickPayChain::tip() const {
 }
 
 Decimal QuickPayChain::balance_of(const std::string& qkh_addr) const {
-    auto it = balances_.find(qkh_addr);
-    return (it == balances_.end()) ? Decimal() : it->second;
+    auto it = exec_state_.balances.find(qkh_addr);
+    return (it == exec_state_.balances.end()) ? Decimal() : it->second;
 }
 
 Decimal QuickPayChain::immature_balance_of(const std::string& qkh_addr) const {
     Decimal total;
-    for (const auto& ir : immature_rewards_) {
+    for (const auto& ir : exec_state_.immature_rewards) {
         if (ir.miner == qkh_addr) {
             total += ir.amount;
         }
@@ -49,8 +49,8 @@ Decimal QuickPayChain::immature_balance_of(const std::string& qkh_addr) const {
 }
 
 uint64_t QuickPayChain::nonce_of(const std::string& qkh_addr) const {
-    auto it = nonces_.find(qkh_addr);
-    return (it == nonces_.end()) ? 0ULL : it->second;
+    auto it = exec_state_.nonces.find(qkh_addr);
+    return (it == exec_state_.nonces.end()) ? 0ULL : it->second;
 }
 
 std::vector<std::string> QuickPayChain::active_hashes() const {
@@ -175,58 +175,40 @@ bool QuickPayChain::is_qpl_active_at(uint64_t height) const {
 }
 
 uint64_t QuickPayChain::pq_epoch(const std::string& qkh_addr) const {
-    auto it = pq_epochs_.find(qkh_addr);
-    return (it == pq_epochs_.end()) ? 0ULL : it->second;
+    auto it = exec_state_.pq_epochs.find(qkh_addr);
+    return (it == exec_state_.pq_epochs.end()) ? 0ULL : it->second;
 }
 
 std::string QuickPayChain::active_pq_pubkey(const std::string& qkh_addr) const {
-    auto it = active_pq_pubkeys_.find(qkh_addr);
-    return (it == active_pq_pubkeys_.end()) ? std::string() : it->second;
+    auto it = exec_state_.active_pq_pubkeys.find(qkh_addr);
+    return (it == exec_state_.active_pq_pubkeys.end()) ? std::string() : it->second;
 }
 
 bool QuickPayChain::is_qpl_ref_txid_used(const std::string& ref_txid) const {
-    return used_qpl_ref_txids_.find(ref_txid) != used_qpl_ref_txids_.end();
+    return exec_state_.used_qpl_ref_txids.find(ref_txid) != exec_state_.used_qpl_ref_txids.end();
 }
 
 bool QuickPayChain::is_valid_qpl_ref_txid_for_addr(const std::string& ref_txid, const std::string& qkh_addr) const {
     if (is_qpl_ref_txid_used(ref_txid)) return false;
-    auto it = tx_parties_.find(ref_txid);
-    if (it == tx_parties_.end()) return false;
+    auto it = exec_state_.tx_parties.find(ref_txid);
+    if (it == exec_state_.tx_parties.end()) return false;
     return it->second.second == qkh_addr;
 }
 
 bool QuickPayChain::is_pq_pubkey_retired_or_active(const std::string& pubkey_hex) const {
-    if (retired_pq_pubkeys_.find(pubkey_hex) != retired_pq_pubkeys_.end()) return true;
-    for (const auto& kv : active_pq_pubkeys_) {
+    if (exec_state_.retired_pq_pubkeys.find(pubkey_hex) != exec_state_.retired_pq_pubkeys.end()) return true;
+    for (const auto& kv : exec_state_.active_pq_pubkeys) {
         if (kv.second == pubkey_hex) return true;
     }
     return false;
 }
 
 QuickPayChain::ChainExecState QuickPayChain::snapshot_exec_state() const {
-    ChainExecState st;
-    st.balances = balances_;
-    st.nonces = nonces_;
-    st.immature_rewards = immature_rewards_;
-    st.used_pq_leaves = used_pq_leaves_;
-    st.pq_epochs = pq_epochs_;
-    st.active_pq_pubkeys = active_pq_pubkeys_;
-    st.retired_pq_pubkeys = retired_pq_pubkeys_;
-    st.used_qpl_ref_txids = used_qpl_ref_txids_;
-    st.tx_parties = tx_parties_;
-    return st;
+    return exec_state_;
 }
 
 void QuickPayChain::apply_exec_state(ChainExecState&& st) {
-    balances_ = std::move(st.balances);
-    nonces_ = std::move(st.nonces);
-    immature_rewards_ = std::move(st.immature_rewards);
-    used_pq_leaves_ = std::move(st.used_pq_leaves);
-    pq_epochs_ = std::move(st.pq_epochs);
-    active_pq_pubkeys_ = std::move(st.active_pq_pubkeys);
-    retired_pq_pubkeys_ = std::move(st.retired_pq_pubkeys);
-    used_qpl_ref_txids_ = std::move(st.used_qpl_ref_txids);
-    tx_parties_ = std::move(st.tx_parties);
+    exec_state_ = std::move(st);
 }
 
 ProtocolUpgrade QuickPayChain::active_protocol_upgrade() const {
@@ -268,7 +250,7 @@ void QuickPayChain::record_sidechain_block(const std::string& block_hash) {
 void QuickPayChain::record_block_pq_leaves(const Block& block) {
     auto set_leaf = [&](const std::string& addr, uint32_t leaf) {
         if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) return;
-        auto& bits = used_pq_leaves_[addr];
+        auto& bits = exec_state_.used_pq_leaves[addr];
         bits[leaf >> 6] |= (1ULL << (leaf & 63U));
     };
     for (const auto& tx : block.p2p_txs) {
@@ -295,15 +277,15 @@ void QuickPayChain::record_block_pq_leaves(const Block& block) {
 
 bool QuickPayChain::is_pq_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const {
     if (leaf_idx >= QuantumHashSignatureScheme::LEAF_COUNT) return false;
-    auto it = used_pq_leaves_.find(qkh_addr);
-    if (it == used_pq_leaves_.end()) return false;
+    auto it = exec_state_.used_pq_leaves.find(qkh_addr);
+    if (it == exec_state_.used_pq_leaves.end()) return false;
     return (it->second[leaf_idx >> 6] & (1ULL << (leaf_idx & 63U))) != 0ULL;
 }
 
 std::vector<uint32_t> QuickPayChain::pq_leaves_used_on_chain(const std::string& qkh_addr) const {
     std::vector<uint32_t> out;
-    auto it = used_pq_leaves_.find(qkh_addr);
-    if (it == used_pq_leaves_.end()) return out;
+    auto it = exec_state_.used_pq_leaves.find(qkh_addr);
+    if (it == exec_state_.used_pq_leaves.end()) return out;
     for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
         if ((it->second[i >> 6] & (1ULL << (i & 63U))) != 0ULL) {
             out.push_back(i);
@@ -906,9 +888,8 @@ ValidationResult QuickPayChain::load_trusted_wire_block(const std::string& wire_
         return ValidationResult::fail(6, "Block hash does not match consensus checkpoint at height " + std::to_string(block.header.index));
     }
 
-    ChainExecState load_trial = snapshot_exec_state();
     std::string err;
-    if (!apply_block_to_state(block, network_version_, net_params_.coinbase_maturity, qpl_activation_height_, load_trial, err)) {
+    if (!apply_block_to_state(block, network_version_, net_params_.coinbase_maturity, qpl_activation_height_, exec_state_, err)) {
         return ValidationResult::fail(6, err);
     }
     Work128 prev_work = blocks_.empty() ? Work128::from_u64(0ULL) : block_index_.at(blocks_.back().header.block_hash).cumulative_work;
@@ -916,7 +897,6 @@ ValidationResult QuickPayChain::load_trusted_wire_block(const std::string& wire_
     block_index_[block.header.block_hash] = {
         block, new_work, compute_asert_diff_sec(block), compute_anchor1_ts(block)};
     blocks_.push_back(block);
-    apply_exec_state(std::move(load_trial));
     for (const auto& tx : block.p2p_txs) {
         tx_height_index_[tx.tx_id()] = block.header.index;
     }
