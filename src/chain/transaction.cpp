@@ -1,5 +1,6 @@
 #include "quickpay/chain/transaction.hpp"
 #include "quickpay/core/address.hpp"
+#include "quickpay/core/network.hpp"
 
 #include <cstdio>
 #include <map>
@@ -19,12 +20,30 @@ JsonObject P2PTxQKH::to_signing_json_object() const {
     return obj;
 }
 
+JsonObject P2PTxQKH::to_signing_json_object(const std::string& network_version) const {
+    if (!is_valid_network_version_tag(network_version)) {
+        throw std::invalid_argument("Invalid network version tag for signing preimage (expected '00', '01', or '02')");
+    }
+    JsonObject obj = to_signing_json_object();
+    obj["network"] = JsonValue(network_version);
+    return obj;
+}
+
 std::string P2PTxQKH::signing_payload_json() const {
     return JsonValue(to_signing_json_object()).dump_canonical();
 }
 
+std::string P2PTxQKH::signing_payload_json(const std::string& network_version) const {
+    return JsonValue(to_signing_json_object(network_version)).dump_canonical();
+}
+
 std::vector<uint8_t> P2PTxQKH::signing_payload_bytes() const {
     std::string s = signing_payload_json();
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+std::vector<uint8_t> P2PTxQKH::signing_payload_bytes(const std::string& network_version) const {
+    std::string s = signing_payload_json(network_version);
     return std::vector<uint8_t>(s.begin(), s.end());
 }
 
@@ -351,18 +370,84 @@ P2PTxQKH P2PTxQKH::from_qr_payload(const std::string& qr_payload) {
     return tx;
 }
 
+namespace {
+
+std::vector<uint8_t> payer_signing_bytes(const P2PTxQKH& tx,
+                                         const std::string& network_version,
+                                         bool bind_network) {
+    return bind_network ? tx.signing_payload_bytes(network_version) : tx.signing_payload_bytes();
+}
+
+std::vector<uint8_t> recipient_acceptance_bytes(const std::string& a_tx_id,
+                                                const std::string& network_version,
+                                                bool bind_network) {
+    if (!bind_network) {
+        return std::vector<uint8_t>(a_tx_id.begin(), a_tx_id.end());
+    }
+    std::string tagged = "QPQR2-NET:" + network_version + ":" + a_tx_id;
+    return std::vector<uint8_t>(tagged.begin(), tagged.end());
+}
+
+size_t pq_sig_hex_len_for_pubkey(const std::string& pubkey_hex) {
+    if (is_pq_expanded_pubkey_hex(pubkey_hex)) return QuantumExpandedSignatureScheme::SIG_HEX_LEN;
+    if (is_pq_pubkey_hex(pubkey_hex)) return QuantumHashSignatureScheme::SIG_HEX_LEN;
+    return 0;
+}
+
+std::string sign_by_pubkey(const std::string& pubkey_hex,
+                           const std::vector<uint8_t>& priv,
+                           const std::vector<uint8_t>& msg,
+                           const ISignatureScheme& scheme,
+                           int64_t leaf_idx) {
+    if (is_pq_expanded_pubkey_hex(pubkey_hex)) {
+        return (leaf_idx >= 0)
+            ? quantum_expanded_signature_scheme().sign_with_leaf(priv, msg, static_cast<uint32_t>(leaf_idx))
+            : quantum_expanded_signature_scheme().sign(priv, msg);
+    }
+    if (is_pq_pubkey_hex(pubkey_hex)) {
+        return (leaf_idx >= 0)
+            ? quantum_signature_scheme().sign_with_leaf(priv, msg, static_cast<uint32_t>(leaf_idx))
+            : quantum_signature_scheme().sign(priv, msg);
+    }
+    return scheme.sign(priv, msg);
+}
+
+bool verify_by_pubkey(const std::string& pubkey_hex,
+                      const std::vector<uint8_t>& msg,
+                      const std::string& sig_hex,
+                      const ISignatureScheme& scheme) {
+    if (is_pq_expanded_pubkey_hex(pubkey_hex)) {
+        return quantum_expanded_signature_scheme().verify(pubkey_hex, msg, sig_hex);
+    }
+    if (is_pq_pubkey_hex(pubkey_hex)) {
+        return quantum_signature_scheme().verify(pubkey_hex, msg, sig_hex);
+    }
+    return scheme.verify(pubkey_hex, msg, sig_hex);
+}
+
+} // namespace
+
 void P2PTxQKH::sign(const std::vector<uint8_t>& private_key,
                     const ISignatureScheme& scheme,
                     int64_t sender_leaf_idx) {
-    if (is_pq_pubkey_hex(pubkey)) {
-        uint32_t leaf = (sender_leaf_idx >= 0)
-            ? static_cast<uint32_t>(sender_leaf_idx)
-            : static_cast<uint32_t>(nonce);
-        sig = quantum_signature_scheme().sign_with_leaf(
-            private_key, signing_payload_bytes(), leaf);
-        return;
+    const int64_t leaf = is_any_pq_pubkey_hex(pubkey)
+        ? ((sender_leaf_idx >= 0) ? sender_leaf_idx : static_cast<int64_t>(nonce))
+        : -1;
+    sig = sign_by_pubkey(pubkey, private_key, signing_payload_bytes(), scheme, leaf);
+}
+
+void P2PTxQKH::sign_for_network(const std::vector<uint8_t>& private_key,
+                                const std::string& network_version,
+                                const ISignatureScheme& scheme,
+                                int64_t sender_leaf_idx) {
+    if (!is_valid_network_version_tag(network_version)) {
+        throw std::invalid_argument("Invalid network version tag for transaction signing");
     }
-    sig = scheme.sign(private_key, signing_payload_bytes());
+    std::vector<uint8_t> payload = signing_payload_bytes(network_version);
+    const int64_t leaf = is_any_pq_pubkey_hex(pubkey)
+        ? ((sender_leaf_idx >= 0) ? sender_leaf_idx : static_cast<int64_t>(nonce))
+        : -1;
+    sig = sign_by_pubkey(pubkey, private_key, payload, scheme, leaf);
 }
 
 void P2PTxQKH::counter_sign_recipient(const std::vector<uint8_t>& recipient_privkey,
@@ -372,10 +457,7 @@ void P2PTxQKH::counter_sign_recipient(const std::vector<uint8_t>& recipient_priv
     if (!is_qr_mutual()) {
         throw std::invalid_argument("Transaction is not a 2-party QR mutual payment");
     }
-    const bool payer_ok = is_pq_pubkey_hex(pubkey)
-        ? quantum_signature_scheme().verify(pubkey, signing_payload_bytes(), sig)
-        : scheme.verify(pubkey, signing_payload_bytes(), sig);
-    if (!payer_ok) {
+    if (!verify_by_pubkey(pubkey, signing_payload_bytes(), sig, scheme)) {
         throw std::invalid_argument("Payer signature in QR is invalid");
     }
     try {
@@ -389,33 +471,68 @@ void P2PTxQKH::counter_sign_recipient(const std::vector<uint8_t>& recipient_priv
     }
     std::string a_tx_id = tx_id();
     std::vector<uint8_t> msg(a_tx_id.begin(), a_tx_id.end());
-    std::string b_sig = is_pq_pubkey_hex(recipient_pubkey_hex)
-        ? (recipient_leaf_idx >= 0
-               ? quantum_signature_scheme().sign_with_leaf(recipient_privkey, msg, static_cast<uint32_t>(recipient_leaf_idx))
-               : quantum_signature_scheme().sign(recipient_privkey, msg))
-        : scheme.sign(recipient_privkey, msg);
+    std::string b_sig = sign_by_pubkey(recipient_pubkey_hex, recipient_privkey, msg, scheme, recipient_leaf_idx);
+    sig = sig + recipient_pubkey_hex + b_sig;
+}
+
+void P2PTxQKH::counter_sign_recipient_for_network(const std::vector<uint8_t>& recipient_privkey,
+                                                  const std::string& recipient_pubkey_hex,
+                                                  const std::string& network_version,
+                                                  const ISignatureScheme& scheme,
+                                                  int64_t recipient_leaf_idx) {
+    if (!is_valid_network_version_tag(network_version)) {
+        throw std::invalid_argument("Invalid network version tag for recipient counter-signing");
+    }
+    if (!is_qr_mutual()) {
+        throw std::invalid_argument("Transaction is not a 2-party QR mutual payment");
+    }
+    std::vector<uint8_t> payer_msg = signing_payload_bytes(network_version);
+    if (!verify_by_pubkey(pubkey, payer_msg, sig, scheme)) {
+        throw std::invalid_argument("Payer signature in QR is invalid for target network");
+    }
+    try {
+        if (!pubkey_matches_qkh_address(hex_to_bytes(recipient_pubkey_hex), to, network_version)) {
+            throw std::invalid_argument("Recipient pubkey does not match transaction 'to' address for target network");
+        }
+    } catch (const std::invalid_argument&) {
+        throw;
+    } catch (...) {
+        throw std::invalid_argument("Invalid recipient pubkey hex");
+    }
+    std::string a_tx_id = tx_id();
+    std::vector<uint8_t> msg = recipient_acceptance_bytes(a_tx_id, network_version, true);
+    std::string b_sig = sign_by_pubkey(recipient_pubkey_hex, recipient_privkey, msg, scheme, recipient_leaf_idx);
     sig = sig + recipient_pubkey_hex + b_sig;
 }
 
 bool P2PTxQKH::verify_signature(const ISignatureScheme& scheme) const {
-    const bool payer_pq = is_pq_pubkey_hex(pubkey);
-    if (!is_qr_mutual()) {
-        if (payer_pq) {
-            return quantum_signature_scheme().verify(pubkey, signing_payload_bytes(), sig);
-        }
-        return scheme.verify(pubkey, signing_payload_bytes(), sig);
+    return verify_signature_for_network("", false, scheme);
+}
+
+bool P2PTxQKH::verify_signature_for_network(const std::string& network_version,
+                                            bool require_network_binding,
+                                            const ISignatureScheme& scheme) const {
+    if (require_network_binding && !is_valid_network_version_tag(network_version)) {
+        return false;
     }
-    size_t a_sig_len = payer_pq
-        ? QuantumHashSignatureScheme::SIG_HEX_LEN
+    std::vector<uint8_t> payer_msg;
+    try {
+        payer_msg = payer_signing_bytes(*this, network_version, require_network_binding);
+    } catch (...) {
+        return false;
+    }
+    const size_t a_pq_len = pq_sig_hex_len_for_pubkey(pubkey);
+    if (!is_qr_mutual()) {
+        return verify_by_pubkey(pubkey, payer_msg, sig, scheme);
+    }
+    size_t a_sig_len = (a_pq_len > 0)
+        ? a_pq_len
         : ((scheme.name() == "QP-Ed25519-SHA3") ? 128 : 64);
     if (sig.size() <= a_sig_len + 66) {
         return false;
     }
     std::string a_sig = sig.substr(0, a_sig_len);
-    const bool payer_ok = payer_pq
-        ? quantum_signature_scheme().verify(pubkey, signing_payload_bytes(), a_sig)
-        : scheme.verify(pubkey, signing_payload_bytes(), a_sig);
-    if (!payer_ok) {
+    if (!verify_by_pubkey(pubkey, payer_msg, a_sig, scheme)) {
         return false;
     }
 
@@ -425,9 +542,9 @@ bool P2PTxQKH::verify_signature(const ISignatureScheme& scheme) const {
         if (rest.size() > cand) {
             std::string cand_pub = rest.substr(0, cand);
             std::string cand_sig = rest.substr(cand);
-            bool expect_pq = is_pq_pubkey_hex(cand_pub);
-            size_t expect_sig_len = expect_pq
-                ? QuantumHashSignatureScheme::SIG_HEX_LEN
+            size_t b_pq_len = pq_sig_hex_len_for_pubkey(cand_pub);
+            size_t expect_sig_len = (b_pq_len > 0)
+                ? b_pq_len
                 : ((scheme.name() == "QP-Ed25519-SHA3") ? 128 : 64);
             if (cand_sig.size() == expect_sig_len) {
                 b_pub_len = cand;
@@ -442,7 +559,10 @@ bool P2PTxQKH::verify_signature(const ISignatureScheme& scheme) const {
     std::string b_pub = rest.substr(0, b_pub_len);
     std::string b_sig = rest.substr(b_pub_len);
     try {
-        if (!pubkey_matches_qkh_address(hex_to_bytes(b_pub), to)) {
+        bool match_to = require_network_binding
+            ? pubkey_matches_qkh_address(hex_to_bytes(b_pub), to, network_version)
+            : pubkey_matches_qkh_address(hex_to_bytes(b_pub), to);
+        if (!match_to) {
             return false;
         }
     } catch (...) {
@@ -452,25 +572,24 @@ bool P2PTxQKH::verify_signature(const ISignatureScheme& scheme) const {
     P2PTxQKH tx_a = *this;
     tx_a.sig = a_sig;
     std::string a_tx_id = tx_a.tx_id();
-    std::vector<uint8_t> msg(a_tx_id.begin(), a_tx_id.end());
-    if (is_pq_pubkey_hex(b_pub)) {
-        return quantum_signature_scheme().verify(b_pub, msg, b_sig);
-    }
-    return scheme.verify(b_pub, msg, b_sig);
+    std::vector<uint8_t> msg = recipient_acceptance_bytes(a_tx_id, network_version, require_network_binding);
+    return verify_by_pubkey(b_pub, msg, b_sig, scheme);
 }
 
 bool P2PTxQKH::is_full_pq_signed() const {
-    if (!is_pq_pubkey_hex(pubkey)) {
+    const size_t a_len = pq_sig_hex_len_for_pubkey(pubkey);
+    if (a_len == 0) {
         return false;
     }
     if (!is_qr_mutual()) {
         return true;
     }
-    constexpr size_t a_sig_len = QuantumHashSignatureScheme::SIG_HEX_LEN;
-    if (sig.size() != a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
+    if (sig.size() <= a_len + 66) {
         return false;
     }
-    return is_pq_pubkey_hex(sig.substr(a_sig_len, 66));
+    std::string b_pub = sig.substr(a_len, 66);
+    const size_t b_len = pq_sig_hex_len_for_pubkey(b_pub);
+    return b_len > 0 && sig.size() == (a_len + 66 + b_len);
 }
 
 size_t P2PTxQKH::weight() const {

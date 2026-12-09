@@ -1,8 +1,11 @@
 #include "quickpay/node/node.hpp"
 #include "quickpay/chain/merkle.hpp"
+#include "quickpay/core/address.hpp"
 #include "quickpay/core/json_canonical.hpp"
 #include "quickpay/miner/miner_engine.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -11,6 +14,13 @@
 #include <random>
 #include <sstream>
 #include <stdexcept>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace quickpay {
 
@@ -151,38 +161,121 @@ void QuickPayNode::load_from_store() {
 }
 
 void QuickPayNode::load_exposed_pq_leaves_unlocked() {
+    pq_leaf_db_healthy_ = true;
+    pq_leaf_db_error_.clear();
     if (config_.data_dir.empty()) return;
-    std::filesystem::path p = std::filesystem::path(config_.data_dir) / "exposed_pq_leaves.json";
-    if (!std::filesystem::exists(p)) return;
+
+    auto fail_db = [&](const std::string& msg) {
+        pq_leaf_db_healthy_ = false;
+        pq_leaf_db_error_ = msg;
+        emit_log("ERROR", "WOTS+ exposure DB integrity check failed (fail-closed): " + msg);
+    };
+
+    std::error_code ec;
+    const std::filesystem::path dir(config_.data_dir);
+    const std::filesystem::path p = dir / "exposed_pq_leaves.json";
+    const std::filesystem::path bak = dir / "exposed_pq_leaves.json.bak";
+    const bool exists_main = std::filesystem::exists(p, ec);
+    if (ec) {
+        fail_db("Cannot stat exposed_pq_leaves.json: " + ec.message());
+        return;
+    }
+    if (!exists_main) {
+        const bool exists_bak = std::filesystem::exists(bak, ec);
+        if (ec) {
+            fail_db("Cannot stat exposed_pq_leaves.json.bak: " + ec.message());
+            return;
+        }
+        if (exists_bak) {
+            fail_db("Primary exposed_pq_leaves.json missing while backup exists");
+        }
+        return;
+    }
+
     try {
         std::ifstream ifs(p, std::ios::binary);
-        if (!ifs) return;
+        if (!ifs) {
+            fail_db("Cannot open exposed_pq_leaves.json for reading");
+            return;
+        }
         std::ostringstream oss;
         oss << ifs.rdbuf();
+        if (ifs.bad()) {
+            fail_db("I/O error reading exposed_pq_leaves.json");
+            return;
+        }
         JsonValue v = JsonValue::parse(oss.str());
-        if (!v.is_object()) return;
+        if (!v.is_object()) {
+            fail_db("exposed_pq_leaves.json root must be a JSON object");
+            return;
+        }
+        std::unordered_map<std::string, std::unordered_map<uint32_t, std::string>> parsed;
         for (const auto& akv : v.as_object()) {
-            if (!akv.second.is_object()) continue;
+            if (!is_valid_qkh_address_for_network(akv.first, net_params_.version_tag)) {
+                fail_db("Invalid QKH address in exposed_pq_leaves.json: " + akv.first);
+                return;
+            }
+            if (!akv.second.is_object()) {
+                fail_db("Address entry is not a JSON object in exposed_pq_leaves.json");
+                return;
+            }
             for (const auto& lkv : akv.second.as_object()) {
+                const std::string& lstr = lkv.first;
+                if (lstr.empty() || (lstr.size() > 1 && lstr[0] == '0') ||
+                    !std::all_of(lstr.begin(), lstr.end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+                    fail_db("Invalid WOTS+ leaf key in exposed_pq_leaves.json: " + lstr);
+                    return;
+                }
+                unsigned long leaf = 0;
                 try {
-                    unsigned long l = std::stoul(lkv.first);
-                    if (l < QuantumHashSignatureScheme::LEAF_COUNT && lkv.second.is_string()) {
-                        exposed_pq_leaves_[akv.first][static_cast<uint32_t>(l)] = lkv.second.as_string();
-                    }
-                } catch (...) {}
+                    leaf = std::stoul(lstr);
+                } catch (...) {
+                    fail_db("Out-of-range WOTS+ leaf key in exposed_pq_leaves.json: " + lstr);
+                    return;
+                }
+                const size_t max_leaves = chain_.is_v7_active_at(chain_.height())
+                    ? QuantumExpandedSignatureScheme::LEAF_COUNT
+                    : QuantumHashSignatureScheme::LEAF_COUNT;
+                if (leaf >= max_leaves) {
+                    fail_db("WOTS+ leaf index out of bounds in exposed_pq_leaves.json: " + lstr);
+                    return;
+                }
+                if (!lkv.second.is_string() || !is_valid_hex64_lower(lkv.second.as_string())) {
+                    fail_db("Invalid tx_id in exposed_pq_leaves.json for leaf " + lstr);
+                    return;
+                }
+                parsed[akv.first][static_cast<uint32_t>(leaf)] = lkv.second.as_string();
             }
         }
-    } catch (...) {}
+        exposed_pq_leaves_ = std::move(parsed);
+    } catch (const std::exception& ex) {
+        fail_db(std::string("Malformed exposed_pq_leaves.json: ") + ex.what());
+    } catch (...) {
+        fail_db("Unknown error parsing exposed_pq_leaves.json");
+    }
 }
 
-void QuickPayNode::save_exposed_pq_leaves_unlocked() const {
-    if (config_.data_dir.empty()) return;
+bool QuickPayNode::save_exposed_pq_leaves_unlocked() const {
+    if (!pq_leaf_db_healthy_) return false;
+    if (config_.data_dir.empty()) return true;
+
+    auto fail_write = [&](const std::string& msg) -> bool {
+        pq_leaf_db_healthy_ = false;
+        pq_leaf_db_error_ = msg;
+        emit_log("ERROR", "WOTS+ exposure DB persistence failed (fail-closed): " + msg);
+        return false;
+    };
+
     try {
         std::filesystem::path dir(config_.data_dir);
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
+        if (ec) {
+            return fail_write("Cannot create data_dir: " + ec.message());
+        }
         std::filesystem::path out_path = dir / "exposed_pq_leaves.json";
         std::filesystem::path tmp_path = dir / "exposed_pq_leaves.json.tmp";
+        std::filesystem::path bak_path = dir / "exposed_pq_leaves.json.bak";
         JsonObject root;
         for (const auto& akv : exposed_pq_leaves_) {
             JsonObject lobj;
@@ -193,17 +286,56 @@ void QuickPayNode::save_exposed_pq_leaves_unlocked() const {
                 root[akv.first] = JsonValue(std::move(lobj));
             }
         }
+        std::string serialized = JsonValue(std::move(root)).dump_canonical() + "\n";
         {
             std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-            if (!ofs) return;
-            ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+            if (!ofs) {
+                return fail_write("Cannot open temporary file exposed_pq_leaves.json.tmp");
+            }
+            ofs.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+            ofs.flush();
+            if (!ofs.good()) {
+                return fail_write("Failed writing or flushing exposed_pq_leaves.json.tmp");
+            }
+            ofs.close();
+            if (ofs.fail()) {
+                return fail_write("Failed closing exposed_pq_leaves.json.tmp");
+            }
         }
+        if (std::filesystem::exists(out_path, ec) && !ec) {
+#ifdef _WIN32
+            if (!CopyFileW(out_path.c_str(), bak_path.c_str(), FALSE)) {
+                DWORD err_code = GetLastError();
+                return fail_write("Failed updating backup exposed_pq_leaves.json.bak (winerr=" +
+                                  std::to_string(err_code) + ")");
+            }
+#else
+            std::filesystem::copy_file(out_path, bak_path,
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                return fail_write("Failed updating backup exposed_pq_leaves.json.bak: " + ec.message());
+            }
+#endif
+        }
+#ifdef _WIN32
+        if (!MoveFileExW(tmp_path.c_str(), out_path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            DWORD err_code = GetLastError();
+            return fail_write("Atomic MoveFileExW of exposed_pq_leaves.json failed (winerr=" +
+                              std::to_string(err_code) + ")");
+        }
+#else
         std::filesystem::rename(tmp_path, out_path, ec);
         if (ec) {
-            std::filesystem::remove(out_path, ec);
-            std::filesystem::rename(tmp_path, out_path, ec);
+            return fail_write("Atomic rename of exposed_pq_leaves.json failed: " + ec.message());
         }
-    } catch (...) {}
+#endif
+        return true;
+    } catch (const std::exception& ex) {
+        return fail_write(std::string("Exception saving exposed_pq_leaves.json: ") + ex.what());
+    } catch (...) {
+        return fail_write("Unknown error saving exposed_pq_leaves.json");
+    }
 }
 
 bool QuickPayNode::record_exposed_tx_leaves_unlocked(const P2PTxQKH& tx, bool persist) {
@@ -216,28 +348,28 @@ bool QuickPayNode::record_exposed_tx_leaves_unlocked(const P2PTxQKH& tx, bool pe
             changed = true;
         }
     };
-    if (is_pq_pubkey_hex(tx.pubkey)) {
-        if (auto leaf = extract_pq_leaf_index(tx.sig)) {
+    if (is_any_pq_pubkey_hex(tx.pubkey)) {
+        if (auto leaf = extract_pq_leaf_index_for_pubkey(tx.pubkey, tx.sig)) {
             record_one(tx.from, *leaf);
         }
     }
     if (tx.is_qr_mutual()) {
-        const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
-            ? QuantumHashSignatureScheme::SIG_HEX_LEN
-            : 128;
+        const size_t a_sig_len = is_pq_expanded_pubkey_hex(tx.pubkey)
+            ? QuantumExpandedSignatureScheme::SIG_HEX_LEN
+            : (is_pq_pubkey_hex(tx.pubkey) ? QuantumHashSignatureScheme::SIG_HEX_LEN : 128);
         if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
             std::string b_pub = tx.sig.substr(a_sig_len, 66);
-            if (is_pq_pubkey_hex(b_pub)) {
-                if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
+            if (is_any_pq_pubkey_hex(b_pub)) {
+                if (auto b_leaf = extract_pq_leaf_index_for_pubkey(b_pub, tx.sig.substr(a_sig_len + 66))) {
                     record_one(tx.to, *b_leaf);
                 }
             }
         }
     }
     if (changed && persist) {
-        save_exposed_pq_leaves_unlocked();
+        return save_exposed_pq_leaves_unlocked();
     }
-    return changed;
+    return true;
 }
 
 bool QuickPayNode::is_exposed_pq_leaf_unlocked(const std::string& qkh_addr,
@@ -1566,7 +1698,10 @@ MempoolResult QuickPayNode::submit_tx_internal(const P2PTxQKH& tx, uint64_t sour
     MempoolResult res;
     {
         std::lock_guard<std::mutex> lk(state_mu_);
-        if ((net_params_.version_tag == "00" || net_params_.version_tag == "01") && !tx.is_full_pq_signed() &&
+        if (!pq_leaf_db_healthy_) {
+            res.accepted = false;
+            res.reason = "WOTS+ exposure database unhealthy (fail-closed): " + pq_leaf_db_error_;
+        } else if ((net_params_.version_tag == "00" || net_params_.version_tag == "01") && !tx.is_full_pq_signed() &&
             is_protocol_active(net_params_.version_tag, chain_.height(), 5)) {
             res.accepted = false;
             res.reason = (net_params_.version_tag == "00")
@@ -1577,8 +1712,10 @@ MempoolResult QuickPayNode::submit_tx_internal(const P2PTxQKH& tx, uint64_t sour
                 return is_exposed_pq_leaf_unlocked(addr, leaf, tid);
             };
             res = mempool_.add_tx(tx, chain_, exposed_fn);
-            if (res.accepted) {
-                record_exposed_tx_leaves_unlocked(tx, true);
+            if (res.accepted && !record_exposed_tx_leaves_unlocked(tx, true)) {
+                mempool_.remove_tx(res.tx_id);
+                res.accepted = false;
+                res.reason = "WOTS+ exposure persistence failed (fail-closed): " + pq_leaf_db_error_;
             }
         }
     }
@@ -1624,19 +1761,18 @@ ValidationResult QuickPayNode::submit_wire_block_internal(const std::string& wir
             tx_cnt = tip_b.p2p_txs.size();
             method_str = tip_b.header.method;
             if (!res.disconnected_txs.empty()) {
-                bool exposed_dirty = false;
                 for (const auto& dtx : res.disconnected_txs) {
-                    if (record_exposed_tx_leaves_unlocked(dtx, false)) {
-                        exposed_dirty = true;
-                    }
+                    (void)record_exposed_tx_leaves_unlocked(dtx, false);
                 }
-                if (exposed_dirty) {
-                    save_exposed_pq_leaves_unlocked();
+                if (pq_leaf_db_healthy_) {
+                    (void)save_exposed_pq_leaves_unlocked();
                 }
-                auto exposed_fn = [this](const std::string& addr, uint32_t leaf, const std::string& tid) {
-                    return is_exposed_pq_leaf_unlocked(addr, leaf, tid);
-                };
-                mempool_.requeue_txs(res.disconnected_txs, chain_, exposed_fn);
+                if (pq_leaf_db_healthy_) {
+                    auto exposed_fn = [this](const std::string& addr, uint32_t leaf, const std::string& tid) {
+                        return is_exposed_pq_leaf_unlocked(addr, leaf, tid);
+                    };
+                    mempool_.requeue_txs(res.disconnected_txs, chain_, exposed_fn);
+                }
             }
             mempool_.on_block_connected(res.connected_txs, chain_);
             mp_size = mempool_.size();
@@ -1822,6 +1958,18 @@ Decimal QuickPayNode::balance_of(const std::string& qkh_addr) const {
     return chain_.balance_of(qkh_addr);
 }
 
+Decimal QuickPayNode::pending_outgoing_of(const std::string& qkh_addr) const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return mempool_.pending_spend_for_sender(qkh_addr);
+}
+
+Decimal QuickPayNode::available_balance_of(const std::string& qkh_addr) const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    Decimal confirmed = chain_.balance_of(qkh_addr);
+    Decimal pending_out = mempool_.pending_spend_for_sender(qkh_addr);
+    return (confirmed > pending_out) ? (confirmed - pending_out) : Decimal();
+}
+
 Decimal QuickPayNode::immature_balance_of(const std::string& qkh_addr) const {
     std::lock_guard<std::mutex> lk(state_mu_);
     return chain_.immature_balance_of(qkh_addr);
@@ -1982,6 +2130,21 @@ std::vector<uint32_t> QuickPayNode::used_pq_leaves_for_address(const std::string
         }
     }
     return std::vector<uint32_t>(leaves.begin(), leaves.end());
+}
+
+bool QuickPayNode::is_pq_leaf_db_healthy() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return pq_leaf_db_healthy_;
+}
+
+std::string QuickPayNode::pq_leaf_db_error() const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return pq_leaf_db_error_;
+}
+
+void QuickPayNode::set_v7_activation_height(uint64_t height) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    chain_.set_v7_activation_height(height);
 }
 
 std::pair<Decimal, Decimal> QuickPayNode::estimate_fee(int target_blocks, size_t tx_weight) const {

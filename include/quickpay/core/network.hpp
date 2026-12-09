@@ -4,6 +4,7 @@
 #include "quickpay/core/decimal.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <string>
 
 namespace quickpay {
@@ -42,6 +43,8 @@ NetworkParams get_network_params(NetworkType type);
 NetworkParams parse_network_name(const std::string& name);
 bool is_valid_network_version_tag(const std::string& tag);
 uint8_t address_prefix_byte_for_version(const std::string& tag);
+
+inline constexpr uint64_t PROTOCOL_V7_UNACTIVATED = std::numeric_limits<uint64_t>::max();
 
 struct ProtocolUpgrade {
     uint32_t version = 1;

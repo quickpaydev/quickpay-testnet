@@ -89,6 +89,9 @@ public:
 
     void add_checkpoint(uint64_t height, const std::string& block_hash);
     const std::map<uint64_t, std::string>& checkpoints() const { return checkpoints_; }
+    void set_v7_activation_height(uint64_t height) { v7_activation_height_ = height; }
+    uint64_t v7_activation_height() const { return v7_activation_height_; }
+    bool is_v7_active_at(uint64_t height) const;
     ProtocolUpgrade active_protocol_upgrade() const;
     uint32_t active_protocol_version() const;
 
@@ -136,6 +139,7 @@ private:
     NetworkParams net_params_;
     size_t max_block_weight_;
     const ISignatureScheme& scheme_;
+    uint64_t v7_activation_height_ = PROTOCOL_V7_UNACTIVATED;
 
     std::vector<Block> blocks_;
     std::unordered_map<std::string, BlockEntry> block_index_;
@@ -143,7 +147,7 @@ private:
     std::deque<std::string> orphan_fifo_;
     std::deque<std::string> sidechain_fifo_;
     std::unordered_map<std::string, uint64_t> tx_height_index_;
-    std::unordered_map<std::string, std::array<uint64_t, 2>> used_pq_leaves_;
+    std::unordered_map<std::string, std::array<uint64_t, 16>> used_pq_leaves_;
     std::map<std::string, Decimal> balances_;
     std::map<std::string, uint64_t> nonces_;
     std::vector<ImmatureReward> immature_rewards_;

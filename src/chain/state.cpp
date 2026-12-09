@@ -166,6 +166,10 @@ void QuickPayChain::add_checkpoint(uint64_t height, const std::string& block_has
     checkpoints_[height] = block_hash;
 }
 
+bool QuickPayChain::is_v7_active_at(uint64_t height) const {
+    return height >= v7_activation_height_ || is_protocol_active(network_version_, height, 7);
+}
+
 ProtocolUpgrade QuickPayChain::active_protocol_upgrade() const {
     uint64_t h = blocks_.empty() ? 0 : blocks_.back().header.index;
     return active_protocol_at(network_version_, h);
@@ -204,24 +208,24 @@ void QuickPayChain::record_sidechain_block(const std::string& block_hash) {
 
 void QuickPayChain::record_block_pq_leaves(const Block& block) {
     auto set_leaf = [&](const std::string& addr, uint32_t leaf) {
-        if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) return;
+        if (leaf >= QuantumExpandedSignatureScheme::LEAF_COUNT) return;
         auto& bits = used_pq_leaves_[addr];
         bits[leaf >> 6] |= (1ULL << (leaf & 63U));
     };
     for (const auto& tx : block.p2p_txs) {
-        if (is_pq_pubkey_hex(tx.pubkey)) {
-            if (auto leaf = extract_pq_leaf_index(tx.sig)) {
+        if (is_any_pq_pubkey_hex(tx.pubkey)) {
+            if (auto leaf = extract_pq_leaf_index_for_pubkey(tx.pubkey, tx.sig)) {
                 set_leaf(tx.from, *leaf);
             }
         }
         if (tx.is_qr_mutual()) {
-            const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
-                ? QuantumHashSignatureScheme::SIG_HEX_LEN
-                : 128;
+            const size_t a_sig_len = is_pq_expanded_pubkey_hex(tx.pubkey)
+                ? QuantumExpandedSignatureScheme::SIG_HEX_LEN
+                : (is_pq_pubkey_hex(tx.pubkey) ? QuantumHashSignatureScheme::SIG_HEX_LEN : 128);
             if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
                 std::string b_pub = tx.sig.substr(a_sig_len, 66);
-                if (is_pq_pubkey_hex(b_pub)) {
-                    if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
+                if (is_any_pq_pubkey_hex(b_pub)) {
+                    if (auto b_leaf = extract_pq_leaf_index_for_pubkey(b_pub, tx.sig.substr(a_sig_len + 66))) {
                         set_leaf(tx.to, *b_leaf);
                     }
                 }
@@ -231,7 +235,7 @@ void QuickPayChain::record_block_pq_leaves(const Block& block) {
 }
 
 bool QuickPayChain::is_pq_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const {
-    if (leaf_idx >= QuantumHashSignatureScheme::LEAF_COUNT) return false;
+    if (leaf_idx >= QuantumExpandedSignatureScheme::LEAF_COUNT) return false;
     auto it = used_pq_leaves_.find(qkh_addr);
     if (it == used_pq_leaves_.end()) return false;
     return (it->second[leaf_idx >> 6] & (1ULL << (leaf_idx & 63U))) != 0ULL;
@@ -241,7 +245,7 @@ std::vector<uint32_t> QuickPayChain::pq_leaves_used_on_chain(const std::string& 
     std::vector<uint32_t> out;
     auto it = used_pq_leaves_.find(qkh_addr);
     if (it == used_pq_leaves_.end()) return out;
-    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumExpandedSignatureScheme::LEAF_COUNT); ++i) {
         if ((it->second[i >> 6] & (1ULL << (i & 63U))) != 0ULL) {
             out.push_back(i);
         }
@@ -526,7 +530,11 @@ ValidationResult QuickPayChain::validate_context_free(
                 ? "Legacy non-quantum transactions and QPQR1 payloads rejected on mainnet"
                 : "Legacy non-quantum transactions and QPQR1 payloads rejected after height 10000");
         }
-        if (!tx.verify_signature(scheme_)) {
+        const bool v7_active = is_v7_active_at(block.header.index);
+        if (!v7_active && is_pq_expanded_pubkey_hex(tx.pubkey)) {
+            return ValidationResult::fail(5, "Expanded 1024-leaf WOTS+ (0x04) requires Protocol v7 activation");
+        }
+        if (!tx.verify_signature_for_network(network_version_, v7_active, scheme_)) {
             return ValidationResult::fail(5, "P2P transaction signature verification failed");
         }
         if (!tx.script.empty() && !is_valid_hex(tx.script)) {

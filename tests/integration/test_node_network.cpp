@@ -13,6 +13,7 @@
 #include <cassert>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <thread>
 #include <vector>
@@ -958,29 +959,254 @@ static void test_pq_leaf_anti_reuse_and_reorg_persistence() {
     fs::remove_all(dir);
 }
 
+static void test_wots_exposure_db_persistence_and_fail_closed() {
+    std::vector<uint8_t> sk_a(32, 0xa1);
+    std::vector<uint8_t> sk_b(32, 0xa2);
+    auto pk_a = derive_pq_public_key(sk_a);
+    auto pk_b = derive_pq_public_key(sk_b);
+    std::string alice = derive_qkh_address(pk_a, 0x78);
+    std::string bob = derive_qkh_address(pk_b, 0x78);
+
+    auto make_funded_dir = [&](const fs::path& dir) {
+        fs::remove_all(dir);
+        NodeConfig cfg;
+        cfg.network = NetworkType::Regtest;
+        cfg.data_dir = dir.string();
+        cfg.p2p_port = 0;
+        cfg.enable_rpc = false;
+        QuickPayNode n(cfg);
+        n.create_genesis(alice, Decimal::parse("100.00000000"), 1764835200ULL);
+        for (int i = 0; i < 6; ++i) n.mine_one_block(alice);
+        return cfg;
+    };
+
+    auto make_tx = [&](uint64_t nonce, uint32_t leaf, const std::string& amt = "1.00000000") {
+        P2PTxQKH tx;
+        tx.from = alice;
+        tx.to = bob;
+        tx.amount = Decimal::parse(amt);
+        tx.fee = Decimal::parse("0.01000000");
+        tx.nonce = nonce;
+        tx.script = "76a91403";
+        tx.pubkey = bytes_to_hex(pk_a);
+        tx.sign(sk_a, default_signature_scheme(), leaf);
+        return tx;
+    };
+
+    // 1. Corruption scenarios: malformed JSON, invalid leaf index, invalid address, invalid tx_id, missing primary with .bak
+    const std::vector<std::string> bad_contents = {
+        "{bad_json",
+        "{\"" + alice + "\":{\"128\":\"" + std::string(64, 'a') + "\"}}",
+        "{\"" + alice + "\":{\"00\":\"" + std::string(64, 'a') + "\"}}",
+        "{\"invalid_qkh_addr\":{\"0\":\"" + std::string(64, 'a') + "\"}}",
+        "{\"" + alice + "\":{\"0\":\"not_64_hex\"}}"
+    };
+    for (size_t idx = 0; idx < bad_contents.size(); ++idx) {
+        fs::path dir = fs::temp_directory_path() / ("qp_wots_bad_" + std::to_string(idx));
+        NodeConfig cfg = make_funded_dir(dir);
+        fs::path db_path = dir / "exposed_pq_leaves.json";
+        {
+            std::ofstream ofs(db_path, std::ios::binary | std::ios::trunc);
+            ofs << bad_contents[idx];
+        }
+        QuickPayNode node(cfg);
+        node.start();
+        assert(!node.is_pq_leaf_db_healthy());
+        assert(!node.pq_leaf_db_error().empty());
+        auto res = node.submit_tx(make_tx(0, 5));
+        assert(!res.accepted);
+        assert(res.reason.find("fail-closed") != std::string::npos);
+        // Ensure corrupted file was NOT silently reset/overwritten
+        {
+            std::ifstream ifs(db_path, std::ios::binary);
+            std::string after((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            assert(after == bad_contents[idx]);
+        }
+        node.stop();
+        fs::remove_all(dir);
+    }
+
+    // 2. Missing primary file while .bak exists -> fail closed
+    {
+        fs::path dir = fs::temp_directory_path() / "qp_wots_missing_primary";
+        NodeConfig cfg = make_funded_dir(dir);
+        {
+            std::ofstream ofs(dir / "exposed_pq_leaves.json.bak", std::ios::binary | std::ios::trunc);
+            ofs << "{}";
+        }
+        QuickPayNode node(cfg);
+        node.start();
+        assert(!node.is_pq_leaf_db_healthy());
+        assert(!node.submit_tx(make_tx(0, 5)).accepted);
+        node.stop();
+        fs::remove_all(dir);
+    }
+
+    // 3. Failed write / atomic replacement (directory blocking exposed_pq_leaves.json.tmp) -> fail-closed & rollback mempool
+    {
+        fs::path dir = fs::temp_directory_path() / "qp_wots_write_fail";
+        NodeConfig cfg = make_funded_dir(dir);
+        QuickPayNode node(cfg);
+        node.start();
+        assert(node.is_pq_leaf_db_healthy());
+        fs::create_directory(dir / "exposed_pq_leaves.json.tmp");
+        auto res = node.submit_tx(make_tx(0, 5));
+        assert(!res.accepted);
+        assert(res.reason.find("fail-closed") != std::string::npos);
+        assert(!node.is_pq_leaf_db_healthy());
+        assert(node.get_status().mempool_size == 0); // Rolled back cleanly!
+
+        // RPC getaddresstxs explicitly surfaces unhealthy state
+        RpcServer rpc(node, "127.0.0.1", 0);
+        rpc.start();
+        JsonObject ap; ap["address"] = JsonValue(alice);
+        JsonValue ar = RpcClient::call("127.0.0.1", rpc.port(), "getaddresstxs", ap);
+        const auto& ares = ar.as_object().at("result").as_object();
+        assert(!ares.at("pq_leaf_db_healthy").as_bool());
+        assert(ares.count("pq_leaf_db_error") > 0);
+        rpc.stop();
+        node.stop();
+        fs::remove_all(dir);
+    }
+}
+
+static void test_wots_concurrency_and_race_conditions() {
+    fs::path dir = fs::temp_directory_path() / "qp_wots_concurrency";
+    fs::remove_all(dir);
+
+    std::vector<uint8_t> sk_a(32, 0xb1);
+    std::vector<uint8_t> sk_b(32, 0xb2);
+    auto pk_a = derive_pq_public_key(sk_a);
+    auto pk_b = derive_pq_public_key(sk_b);
+    std::string alice = derive_qkh_address(pk_a, 0x78);
+    std::string bob = derive_qkh_address(pk_b, 0x78);
+
+    NodeConfig cfg;
+    cfg.network = NetworkType::Regtest;
+    cfg.data_dir = dir.string();
+    cfg.p2p_port = 0;
+    cfg.enable_rpc = false;
+
+    QuickPayNode node(cfg);
+    node.start();
+    node.create_genesis(alice, Decimal::parse("100.00000000"), 1764835200ULL);
+    for (int i = 0; i < 6; ++i) node.mine_one_block(alice);
+
+    // 1. Concurrent duplicate payer leaf #0 across 8 threads -> strictly 1 succeeds
+    {
+        std::atomic<int> accepted{0};
+        std::vector<P2PTxQKH> txs;
+        for (int i = 0; i < 8; ++i) {
+            P2PTxQKH t;
+            t.from = alice;
+            t.to = bob;
+            t.amount = Decimal::parse("1.00000000");
+            t.fee = Decimal::from_raw(1000000LL + i * 10000LL);
+            t.nonce = static_cast<uint64_t>(i);
+            t.script = "76a91403";
+            t.pubkey = bytes_to_hex(pk_a);
+            t.sign(sk_a, default_signature_scheme(), 0);
+            txs.push_back(t);
+        }
+        std::vector<std::thread> workers;
+        for (int i = 0; i < 8; ++i) {
+            workers.emplace_back([&, i]() {
+                if (node.submit_tx(txs[i]).accepted) accepted.fetch_add(1);
+            });
+        }
+        for (auto& w : workers) w.join();
+        assert(accepted.load() == 1);
+    }
+
+    // 2. Concurrent QR recipient leaf #0 collision across 4 threads (distinct payer leaves 10..13, same recipient leaf 0)
+    {
+        std::atomic<int> accepted{0};
+        std::vector<P2PTxQKH> qrs;
+        uint64_t base_n = node.nonce_of(alice);
+        for (int i = 0; i < 4; ++i) {
+            P2PTxQKH q;
+            q.from = alice;
+            q.to = bob;
+            q.amount = Decimal::parse("1.00000000");
+            q.fee = Decimal::parse("0.01500000");
+            q.nonce = base_n + static_cast<uint64_t>(i);
+            q.script = P2PTxQKH::QR_MUTUAL_SCRIPT;
+            q.pubkey = bytes_to_hex(pk_a);
+            q.sign(sk_a, default_signature_scheme(), 10 + i);
+            q.counter_sign_recipient(sk_b, bytes_to_hex(pk_b), default_signature_scheme(), 0);
+            qrs.push_back(q);
+        }
+        std::vector<std::thread> workers;
+        for (int i = 0; i < 4; ++i) {
+            workers.emplace_back([&, i]() {
+                if (node.submit_tx(qrs[i]).accepted) accepted.fetch_add(1);
+            });
+        }
+        for (auto& w : workers) w.join();
+        assert(accepted.load() == 1);
+    }
+
+    // 3. Concurrent RBF leaf reuse + P2P vs local race + query/persistence stress
+    {
+        node.mine_one_block(alice);
+        uint64_t n = node.nonce_of(alice);
+        P2PTxQKH base_tx;
+        base_tx.from = alice;
+        base_tx.to = bob;
+        base_tx.amount = Decimal::parse("1.00000000");
+        base_tx.fee = Decimal::parse("0.01000000");
+        base_tx.nonce = n;
+        base_tx.script = "76a91403";
+        base_tx.pubkey = bytes_to_hex(pk_a);
+        base_tx.sign(sk_a, default_signature_scheme(), 20);
+        assert(node.submit_tx(base_tx).accepted);
+
+        std::atomic<int> rbf_reused_ok{0};
+        std::vector<std::thread> workers;
+        for (int i = 0; i < 6; ++i) {
+            workers.emplace_back([&, i]() {
+                P2PTxQKH rbf = base_tx;
+                rbf.fee = Decimal::from_raw(2000000LL + i * 500000LL);
+                rbf.sign(sk_a, default_signature_scheme(), 20); // Reusing leaf 20 MUST fail under concurrency
+                if (node.submit_tx(rbf).accepted) rbf_reused_ok.fetch_add(1);
+                (void)node.used_pq_leaves_for_address(alice);
+            });
+        }
+        for (auto& w : workers) w.join();
+        assert(rbf_reused_ok.load() == 0);
+    }
+
+    node.stop();
+    fs::remove_all(dir);
+}
+
 int main() {
-    std::cout << "[1/11] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
+    std::cout << "[1/13] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
     test_multi_node_sync_mempool_and_rpc();
-    std::cout << "[2/11] test_fork_resolution_and_chain_reorg\n" << std::flush;
+    std::cout << "[2/13] test_fork_resolution_and_chain_reorg\n" << std::flush;
     test_fork_resolution_and_chain_reorg();
-    std::cout << "[3/11] test_security_and_weaknesses\n" << std::flush;
+    std::cout << "[3/13] test_security_and_weaknesses\n" << std::flush;
     test_security_and_weaknesses();
-    std::cout << "[4/11] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
+    std::cout << "[4/13] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
     test_risk_tiers_auth_storage_ping_and_pool();
-    std::cout << "[5/11] test_pipelined_ibd_over_64_blocks\n" << std::flush;
+    std::cout << "[5/13] test_pipelined_ibd_over_64_blocks\n" << std::flush;
     test_pipelined_ibd_over_64_blocks();
-    std::cout << "[6/11] test_seed_shutdown_peer_continuity\n" << std::flush;
+    std::cout << "[6/13] test_seed_shutdown_peer_continuity\n" << std::flush;
     test_seed_shutdown_peer_continuity();
-    std::cout << "[7/11] test_mempool_sync_on_handshake\n" << std::flush;
+    std::cout << "[7/13] test_mempool_sync_on_handshake\n" << std::flush;
     test_mempool_sync_on_handshake();
-    std::cout << "[8/11] test_p2p_dos_and_pool_hardening\n" << std::flush;
+    std::cout << "[8/13] test_p2p_dos_and_pool_hardening\n" << std::flush;
     test_p2p_dos_and_pool_hardening();
-    std::cout << "[9/11] test_audit_integration_hardening\n" << std::flush;
+    std::cout << "[9/13] test_audit_integration_hardening\n" << std::flush;
     test_audit_integration_hardening();
-    std::cout << "[10/11] test_mining_pool_cache_and_interruptible_solo_mine\n" << std::flush;
+    std::cout << "[10/13] test_mining_pool_cache_and_interruptible_solo_mine\n" << std::flush;
     test_mining_pool_cache_and_interruptible_solo_mine();
-    std::cout << "[11/11] test_pq_leaf_anti_reuse_and_reorg_persistence\n" << std::flush;
+    std::cout << "[11/13] test_pq_leaf_anti_reuse_and_reorg_persistence\n" << std::flush;
     test_pq_leaf_anti_reuse_and_reorg_persistence();
+    std::cout << "[12/13] test_wots_exposure_db_persistence_and_fail_closed\n" << std::flush;
+    test_wots_exposure_db_persistence_and_fail_closed();
+    std::cout << "[13/13] test_wots_concurrency_and_race_conditions\n" << std::flush;
+    test_wots_concurrency_and_race_conditions();
     std::cout << "ALL MULTI-NODE, RPC, REORG & SECURITY TESTS PASSED\n";
     return 0;
 }

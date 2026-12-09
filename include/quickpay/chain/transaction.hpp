@@ -25,8 +25,11 @@ struct P2PTxQKH {
     bool is_qr_mutual() const { return script == QR_MUTUAL_SCRIPT; }
 
     JsonObject to_signing_json_object() const;
+    JsonObject to_signing_json_object(const std::string& network_version) const;
     std::string signing_payload_json() const;
+    std::string signing_payload_json(const std::string& network_version) const;
     std::vector<uint8_t> signing_payload_bytes() const;
+    std::vector<uint8_t> signing_payload_bytes(const std::string& network_version) const;
 
     JsonObject to_json_object() const;
     JsonObject to_rpc_json_object() const;
@@ -41,12 +44,27 @@ struct P2PTxQKH {
               const ISignatureScheme& scheme = default_signature_scheme(),
               int64_t sender_leaf_idx = -1);
 
+    void sign_for_network(const std::vector<uint8_t>& private_key,
+                          const std::string& network_version,
+                          const ISignatureScheme& scheme = default_signature_scheme(),
+                          int64_t sender_leaf_idx = -1);
+
     void counter_sign_recipient(const std::vector<uint8_t>& recipient_privkey,
                                 const std::string& recipient_pubkey_hex,
                                 const ISignatureScheme& scheme = default_signature_scheme(),
                                 int64_t recipient_leaf_idx = -1);
 
+    void counter_sign_recipient_for_network(const std::vector<uint8_t>& recipient_privkey,
+                                            const std::string& recipient_pubkey_hex,
+                                            const std::string& network_version,
+                                            const ISignatureScheme& scheme = default_signature_scheme(),
+                                            int64_t recipient_leaf_idx = -1);
+
     bool verify_signature(const ISignatureScheme& scheme = default_signature_scheme()) const;
+
+    bool verify_signature_for_network(const std::string& network_version,
+                                      bool require_network_binding,
+                                      const ISignatureScheme& scheme = default_signature_scheme()) const;
 
     bool is_full_pq_signed() const;
 

@@ -151,6 +151,8 @@ public:
     bool is_syncing(uint64_t* out_local_h = nullptr, uint64_t* out_peer_h = nullptr) const;
     std::vector<PeerInfo> get_peers() const;
     Decimal balance_of(const std::string& qkh_addr) const;
+    Decimal pending_outgoing_of(const std::string& qkh_addr) const;
+    Decimal available_balance_of(const std::string& qkh_addr) const;
     Decimal immature_balance_of(const std::string& qkh_addr) const;
     uint64_t nonce_of(const std::string& qkh_addr) const;
     std::vector<std::string> mempool_tx_ids() const;
@@ -162,6 +164,9 @@ public:
     std::optional<TxLookupInfo> get_tx_details(const std::string& tx_id) const;
     std::vector<AddressTxRecord> get_address_txs(const std::string& qkh_addr, size_t limit = 100) const;
     std::vector<uint32_t> used_pq_leaves_for_address(const std::string& qkh_addr) const;
+    bool is_pq_leaf_db_healthy() const;
+    std::string pq_leaf_db_error() const;
+    void set_v7_activation_height(uint64_t height);
     std::pair<Decimal, Decimal> estimate_fee(int target_blocks, size_t tx_weight = 320) const;
 
 private:
@@ -189,6 +194,8 @@ private:
     Mempool mempool_;
     BlockStore store_;
     std::unordered_map<std::string, std::unordered_map<uint32_t, std::string>> exposed_pq_leaves_;
+    mutable bool pq_leaf_db_healthy_ = true;
+    mutable std::string pq_leaf_db_error_;
 
     void connect_peer_async(const std::string& host, uint16_t port, bool is_seed = false);
 
@@ -237,7 +244,7 @@ private:
     void load_from_store();
     void persist_block_unlocked(const Block& b, bool full_rewrite = false);
     void load_exposed_pq_leaves_unlocked();
-    void save_exposed_pq_leaves_unlocked() const;
+    bool save_exposed_pq_leaves_unlocked() const;
     bool record_exposed_tx_leaves_unlocked(const P2PTxQKH& tx, bool persist = true);
     bool is_exposed_pq_leaf_unlocked(const std::string& qkh_addr, uint32_t leaf_idx, const std::string& tx_id) const;
     void load_known_peers();

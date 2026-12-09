@@ -9,16 +9,19 @@ Mempool::Mempool(size_t max_size, const ISignatureScheme& scheme)
     : max_size_(max_size), scheme_(scheme) {}
 
 bool Mempool::contains(const std::string& tx_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
     return txs_by_id_.find(tx_id) != txs_by_id_.end();
 }
 
 std::optional<P2PTxQKH> Mempool::get(const std::string& tx_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
     auto it = txs_by_id_.find(tx_id);
     if (it == txs_by_id_.end()) return std::nullopt;
     return it->second.tx;
 }
 
 std::vector<std::string> Mempool::tx_ids() const {
+    std::lock_guard<std::mutex> lk(mu_);
     std::vector<std::string> out;
     out.reserve(txs_by_id_.size());
     for (const auto& kv : txs_by_id_) {
@@ -28,6 +31,7 @@ std::vector<std::string> Mempool::tx_ids() const {
 }
 
 uint64_t Mempool::next_nonce_for_sender(const std::string& sender, uint64_t confirmed_nonce) const {
+    std::lock_guard<std::mutex> lk(mu_);
     uint64_t next_n = confirmed_nonce;
     auto it = by_sender_nonce_.find(sender);
     if (it == by_sender_nonce_.end()) return next_n;
@@ -43,6 +47,7 @@ uint64_t Mempool::next_nonce_for_sender(const std::string& sender, uint64_t conf
 }
 
 void Mempool::clear() {
+    std::lock_guard<std::mutex> lk(mu_);
     txs_by_id_.clear();
     by_sender_nonce_.clear();
     pending_pq_leaves_.clear();
@@ -52,19 +57,19 @@ namespace {
 
 std::vector<std::pair<std::string, uint32_t>> extract_tx_pq_leaves(const P2PTxQKH& tx) {
     std::vector<std::pair<std::string, uint32_t>> out;
-    if (is_pq_pubkey_hex(tx.pubkey)) {
-        if (auto leaf = extract_pq_leaf_index(tx.sig)) {
+    if (is_any_pq_pubkey_hex(tx.pubkey)) {
+        if (auto leaf = extract_pq_leaf_index_for_pubkey(tx.pubkey, tx.sig)) {
             out.emplace_back(tx.from, *leaf);
         }
     }
     if (tx.is_qr_mutual()) {
-        const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
-            ? QuantumHashSignatureScheme::SIG_HEX_LEN
-            : 128;
+        const size_t a_sig_len = is_pq_expanded_pubkey_hex(tx.pubkey)
+            ? QuantumExpandedSignatureScheme::SIG_HEX_LEN
+            : (is_pq_pubkey_hex(tx.pubkey) ? QuantumHashSignatureScheme::SIG_HEX_LEN : 128);
         if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
             std::string b_pub = tx.sig.substr(a_sig_len, 66);
-            if (is_pq_pubkey_hex(b_pub)) {
-                if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
+            if (is_any_pq_pubkey_hex(b_pub)) {
+                if (auto b_leaf = extract_pq_leaf_index_for_pubkey(b_pub, tx.sig.substr(a_sig_len + 66))) {
                     out.emplace_back(tx.to, *b_leaf);
                 }
             }
@@ -76,7 +81,7 @@ std::vector<std::pair<std::string, uint32_t>> extract_tx_pq_leaves(const P2PTxQK
 } // namespace
 
 bool Mempool::is_pending_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const {
-    if (leaf_idx >= QuantumHashSignatureScheme::LEAF_COUNT) return false;
+    if (leaf_idx >= QuantumExpandedSignatureScheme::LEAF_COUNT) return false;
     auto it = pending_pq_leaves_.find(qkh_addr);
     if (it == pending_pq_leaves_.end()) return false;
     return (it->second[leaf_idx >> 6] & (1ULL << (leaf_idx & 63U))) != 0ULL;
@@ -104,10 +109,11 @@ void Mempool::rebuild_pending_pq_leaves() {
 }
 
 std::vector<uint32_t> Mempool::pending_pq_leaves_for_address(const std::string& qkh_addr) const {
+    std::lock_guard<std::mutex> lk(mu_);
     std::vector<uint32_t> out;
     auto it = pending_pq_leaves_.find(qkh_addr);
     if (it == pending_pq_leaves_.end()) return out;
-    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumExpandedSignatureScheme::LEAF_COUNT); ++i) {
         if ((it->second[i >> 6] & (1ULL << (i & 63U))) != 0ULL) {
             out.push_back(i);
         }
@@ -116,6 +122,11 @@ std::vector<uint32_t> Mempool::pending_pq_leaves_for_address(const std::string& 
 }
 
 Decimal Mempool::pending_spend_for_sender(const std::string& sender) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return pending_spend_for_sender_unlocked(sender);
+}
+
+Decimal Mempool::pending_spend_for_sender_unlocked(const std::string& sender) const {
     Decimal total;
     auto it = by_sender_nonce_.find(sender);
     if (it == by_sender_nonce_.end()) return total;
@@ -129,6 +140,7 @@ Decimal Mempool::pending_spend_for_sender(const std::string& sender) const {
 MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
                                const QuickPayChain& chain,
                                const LeafConflictFn& external_leaf_used) {
+    std::lock_guard<std::mutex> lk(mu_);
     const std::string& ver = chain.network_params().version_tag;
     if (!is_valid_qkh_address_for_network(tx.from, ver) ||
         !is_valid_qkh_address_for_network(tx.to, ver)) {
@@ -145,7 +157,11 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
     if (tx.fee.raw() < min_fee_raw) {
         return {false, "", "Transaction fee below minimum fee-per-weight relay policy"};
     }
-    if (!tx.verify_signature(scheme_)) {
+    const bool v7_active = chain.is_v7_active_at(chain.height());
+    if (!v7_active && is_pq_expanded_pubkey_hex(tx.pubkey)) {
+        return {false, "", "Expanded 1024-leaf WOTS+ (0x04) requires Protocol v7 activation"};
+    }
+    if (!tx.verify_signature_for_network(ver, v7_active, scheme_)) {
         return {false, "", "Invalid transaction signature"};
     }
     try {
@@ -157,7 +173,7 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
     }
 
     std::string id = tx.tx_id();
-    if (contains(id)) {
+    if (txs_by_id_.find(id) != txs_by_id_.end()) {
         return {false, id, "Duplicate transaction already in mempool"};
     }
 
@@ -206,7 +222,7 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
 
     Decimal confirmed_bal = chain.balance_of(tx.from);
     try {
-        Decimal pending_spend = pending_spend_for_sender(tx.from) - replaced_spend;
+        Decimal pending_spend = pending_spend_for_sender_unlocked(tx.from) - replaced_spend;
         Decimal needed = pending_spend + tx.amount + tx.fee;
         if (confirmed_bal < needed) {
             return {false, id, "Insufficient balance for pending + new transaction"};
@@ -236,6 +252,27 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
     return {true, id, "OK"};
 }
 
+bool Mempool::remove_tx(const std::string& tx_id) {
+    std::lock_guard<std::mutex> lk(mu_);
+    auto it = txs_by_id_.find(tx_id);
+    if (it == txs_by_id_.end()) return false;
+    std::string sender = it->second.tx.from;
+    uint64_t nonce = it->second.tx.nonce;
+    txs_by_id_.erase(it);
+    auto sit = by_sender_nonce_.find(sender);
+    if (sit != by_sender_nonce_.end()) {
+        auto nit = sit->second.find(nonce);
+        if (nit != sit->second.end() && nit->second == tx_id) {
+            sit->second.erase(nit);
+        }
+        if (sit->second.empty()) {
+            by_sender_nonce_.erase(sit);
+        }
+    }
+    rebuild_pending_pq_leaves();
+    return true;
+}
+
 void Mempool::evict_lowest_fee_rate() {
     if (txs_by_id_.empty()) return;
     auto worst = txs_by_id_.begin();
@@ -259,6 +296,7 @@ void Mempool::evict_lowest_fee_rate() {
 }
 
 void Mempool::on_block_connected(const std::vector<P2PTxQKH>& mined_txs, const QuickPayChain& chain) {
+    std::lock_guard<std::mutex> lk(mu_);
     for (const auto& tx : mined_txs) {
         std::string id = tx.tx_id();
         auto it = txs_by_id_.find(id);
@@ -303,6 +341,7 @@ void Mempool::requeue_txs(const std::vector<P2PTxQKH>& txs,
 
 std::vector<P2PTxQKH> Mempool::select_for_block(size_t max_tx_weight_budget,
                                                  const QuickPayChain& chain) const {
+    std::lock_guard<std::mutex> lk(mu_);
 
     struct Candidate {
         const Entry* entry;
@@ -350,6 +389,7 @@ std::vector<P2PTxQKH> Mempool::select_for_block(size_t max_tx_weight_budget,
 }
 
 int64_t Mempool::estimate_fee_per_weight(int target_blocks, const QuickPayChain& chain) const {
+    std::lock_guard<std::mutex> lk(mu_);
     int clamped_blocks = std::clamp(target_blocks, 1, 10);
     int64_t base_rate = chain.network_params().min_fee_per_weight;
 

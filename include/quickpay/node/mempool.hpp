@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -33,6 +34,8 @@ public:
                          const QuickPayChain& chain,
                          const LeafConflictFn& external_leaf_used = {});
 
+    bool remove_tx(const std::string& tx_id);
+
     void on_block_connected(const std::vector<P2PTxQKH>& mined_txs, const QuickPayChain& chain);
 
     void requeue_txs(const std::vector<P2PTxQKH>& txs,
@@ -50,7 +53,8 @@ public:
     std::optional<P2PTxQKH> get(const std::string& tx_id) const;
     std::vector<std::string> tx_ids() const;
     uint64_t next_nonce_for_sender(const std::string& sender, uint64_t confirmed_nonce) const;
-    size_t size() const { return txs_by_id_.size(); }
+    Decimal pending_spend_for_sender(const std::string& sender) const;
+    size_t size() const { std::lock_guard<std::mutex> lk(mu_); return txs_by_id_.size(); }
     void clear();
 
 private:
@@ -64,13 +68,14 @@ private:
     size_t max_size_;
     const ISignatureScheme& scheme_;
 
+    mutable std::mutex mu_;
     std::unordered_map<std::string, Entry> txs_by_id_;
 
     std::unordered_map<std::string, std::map<uint64_t, std::string>> by_sender_nonce_;
-    std::unordered_map<std::string, std::array<uint64_t, 2>> pending_pq_leaves_;
+    std::unordered_map<std::string, std::array<uint64_t, 16>> pending_pq_leaves_;
 
     void evict_lowest_fee_rate();
-    Decimal pending_spend_for_sender(const std::string& sender) const;
+    Decimal pending_spend_for_sender_unlocked(const std::string& sender) const;
     bool is_pending_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const;
     void mark_tx_leaves(const P2PTxQKH& tx, bool add);
     void rebuild_pending_pq_leaves();

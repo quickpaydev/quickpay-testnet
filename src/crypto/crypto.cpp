@@ -907,78 +907,38 @@ Digest32 pq_leaf_hash(const std::vector<uint8_t>& private_key, uint32_t leaf_idx
     return sha3_256(buf);
 }
 
-std::vector<Digest32> pq_build_merkle_tree(const std::vector<uint8_t>& private_key) {
-    const size_t n = QuantumHashSignatureScheme::LEAF_COUNT;
-    std::vector<Digest32> nodes(2 * n);
-    for (size_t i = 0; i < n; ++i) {
-        nodes[n + i] = pq_leaf_hash(private_key, static_cast<uint32_t>(i));
+std::vector<Digest32> pq_build_merkle_tree_n(const std::vector<uint8_t>& private_key, size_t leaf_count) {
+    std::vector<Digest32> nodes(2 * leaf_count);
+    for (size_t i = 0; i < leaf_count; ++i) {
+        nodes[leaf_count + i] = pq_leaf_hash(private_key, static_cast<uint32_t>(i));
     }
-    for (size_t i = n - 1; i >= 1; --i) {
+    for (size_t i = leaf_count - 1; i >= 1; --i) {
         nodes[i] = pq_merkle_node(nodes[2 * i], nodes[2 * i + 1]);
     }
     return nodes;
 }
 
-} // namespace
-
-std::vector<uint8_t> derive_pq_public_key(const std::vector<uint8_t>& private_key) {
+std::string pq_sign_with_leaf_depth(const std::vector<uint8_t>& private_key,
+                                    const std::vector<uint8_t>& message,
+                                    uint32_t leaf_idx,
+                                    size_t tree_depth) {
+    const size_t leaf_count = (1ULL << tree_depth);
     if (private_key.size() != 32) {
         throw std::invalid_argument("QuickPay PQ private key must be 32 bytes");
     }
-    std::vector<Digest32> tree = pq_build_merkle_tree(private_key);
-    std::vector<uint8_t> out(33);
-    out[0] = 0x03;
-    std::memcpy(out.data() + 1, tree[1].data(), 32);
-    return out;
-}
-
-bool is_pq_pubkey_hex(const std::string& pubkey_hex) {
-    return pubkey_hex.size() == 66 && pubkey_hex[0] == '0' && pubkey_hex[1] == '3' && is_valid_hex(pubkey_hex);
-}
-
-std::optional<uint32_t> extract_pq_leaf_index(const std::string& sig_hex) {
-    if (sig_hex.size() < QuantumHashSignatureScheme::SIG_HEX_LEN) {
-        return std::nullopt;
-    }
-    try {
-        std::vector<uint8_t> raw = hex_to_bytes(sig_hex.substr(0, 8));
-        if (raw.size() != 4) return std::nullopt;
-        uint32_t leaf = pq_read_le32(raw.data());
-        if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) {
-            return std::nullopt;
-        }
-        return leaf;
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-std::string QuantumHashSignatureScheme::sign(const std::vector<uint8_t>& private_key,
-                                             const std::vector<uint8_t>& message) const {
-    Digest32 h = sha3_256(message);
-    uint32_t leaf_idx = pq_read_le32(h.data()) % static_cast<uint32_t>(LEAF_COUNT);
-    return sign_with_leaf(private_key, message, leaf_idx);
-}
-
-std::string QuantumHashSignatureScheme::sign_with_leaf(const std::vector<uint8_t>& private_key,
-                                                       const std::vector<uint8_t>& message,
-                                                       uint32_t leaf_idx) const {
-    if (private_key.size() != 32) {
-        throw std::invalid_argument("QuickPay PQ private key must be 32 bytes");
-    }
-    if (leaf_idx >= static_cast<uint32_t>(LEAF_COUNT)) {
-        throw std::out_of_range("WOTS+ leaf index out of bounds [0..127]; create a new quantum address");
+    if (leaf_idx >= static_cast<uint32_t>(leaf_count)) {
+        throw std::out_of_range("WOTS+ leaf index out of bounds; create a new quantum address");
     }
     auto nibs = pq_message_nibbles(message);
-    std::vector<Digest32> tree = pq_build_merkle_tree(private_key);
+    std::vector<Digest32> tree = pq_build_merkle_tree_n(private_key, leaf_count);
 
     std::vector<uint8_t> out;
-    out.reserve(4 + WOTS_CHAINS * 32 + TREE_DEPTH * 32);
+    out.reserve(4 + QuantumHashSignatureScheme::WOTS_CHAINS * 32 + tree_depth * 32);
     uint8_t le[4];
     pq_write_le32(le, leaf_idx);
     out.insert(out.end(), le, le + 4);
 
-    for (uint8_t c = 0; c < WOTS_CHAINS; ++c) {
+    for (uint8_t c = 0; c < QuantumHashSignatureScheme::WOTS_CHAINS; ++c) {
         Digest32 cur = pq_ots_secret(private_key, leaf_idx, c);
         uint8_t steps = nibs[c];
         for (uint8_t s = 0; s < steps; ++s) {
@@ -987,8 +947,8 @@ std::string QuantumHashSignatureScheme::sign_with_leaf(const std::vector<uint8_t
         out.insert(out.end(), cur.begin(), cur.end());
     }
 
-    size_t idx = LEAF_COUNT + leaf_idx;
-    for (size_t level = 0; level < TREE_DEPTH; ++level) {
+    size_t idx = leaf_count + leaf_idx;
+    for (size_t level = 0; level < tree_depth; ++level) {
         size_t sibling = (idx ^ 1ULL);
         out.insert(out.end(), tree[sibling].begin(), tree[sibling].end());
         idx >>= 1;
@@ -996,34 +956,38 @@ std::string QuantumHashSignatureScheme::sign_with_leaf(const std::vector<uint8_t
     return bytes_to_hex(out);
 }
 
-bool QuantumHashSignatureScheme::verify(const std::string& pubkey_hex,
-                                        const std::vector<uint8_t>& message,
-                                        const std::string& sig_hex) const {
-    if (message.empty() || !is_pq_pubkey_hex(pubkey_hex) || sig_hex.size() != SIG_HEX_LEN) {
+bool pq_verify_depth(const std::string& pubkey_hex,
+                     const std::vector<uint8_t>& message,
+                     const std::string& sig_hex,
+                     uint8_t expected_pk_tag,
+                     size_t tree_depth) {
+    const size_t leaf_count = (1ULL << tree_depth);
+    const size_t sig_hex_len = 8 + (QuantumHashSignatureScheme::WOTS_CHAINS * 64) + (tree_depth * 64);
+    if (message.empty() || pubkey_hex.size() != 66 || !is_valid_hex(pubkey_hex) || sig_hex.size() != sig_hex_len) {
         return false;
     }
     try {
         std::vector<uint8_t> pk = hex_to_bytes(pubkey_hex);
         std::vector<uint8_t> sig = hex_to_bytes(sig_hex);
-        if (pk.size() != 33 || pk[0] != 0x03 || sig.size() != SIG_HEX_LEN / 2) {
+        if (pk.size() != 33 || pk[0] != expected_pk_tag || sig.size() != sig_hex_len / 2) {
             return false;
         }
         uint32_t leaf_idx = pq_read_le32(sig.data());
-        if (leaf_idx >= LEAF_COUNT) return false;
+        if (leaf_idx >= leaf_count) return false;
 
         auto nibs = pq_message_nibbles(message);
         std::vector<uint8_t> leaf_buf;
-        leaf_buf.reserve(10 + 4 + WOTS_CHAINS * 32);
+        leaf_buf.reserve(10 + 4 + QuantumHashSignatureScheme::WOTS_CHAINS * 32);
         const char tag[10] = {'Q', 'P', '-', 'P', 'Q', '-', 'L', 'E', 'A', 'F'};
         leaf_buf.insert(leaf_buf.end(), tag, tag + 10);
         leaf_buf.insert(leaf_buf.end(), sig.data(), sig.data() + 4);
 
         const uint8_t* ptr = sig.data() + 4;
-        for (uint8_t c = 0; c < WOTS_CHAINS; ++c) {
+        for (uint8_t c = 0; c < QuantumHashSignatureScheme::WOTS_CHAINS; ++c) {
             Digest32 cur{};
             std::memcpy(cur.data(), ptr, 32);
             ptr += 32;
-            for (uint8_t s = nibs[c]; s < WOTS_MAX_STEPS; ++s) {
+            for (uint8_t s = nibs[c]; s < QuantumHashSignatureScheme::WOTS_MAX_STEPS; ++s) {
                 cur = pq_chain_step(cur, leaf_idx, c, s);
             }
             leaf_buf.insert(leaf_buf.end(), cur.begin(), cur.end());
@@ -1031,7 +995,7 @@ bool QuantumHashSignatureScheme::verify(const std::string& pubkey_hex,
 
         Digest32 cur_node = sha3_256(leaf_buf);
         uint32_t pos = leaf_idx;
-        for (size_t level = 0; level < TREE_DEPTH; ++level) {
+        for (size_t level = 0; level < tree_depth; ++level) {
             Digest32 sib{};
             std::memcpy(sib.data(), ptr, 32);
             ptr += 32;
@@ -1053,6 +1017,122 @@ bool QuantumHashSignatureScheme::verify(const std::string& pubkey_hex,
     }
 }
 
+} // namespace
+
+std::vector<uint8_t> derive_pq_public_key(const std::vector<uint8_t>& private_key) {
+    if (private_key.size() != 32) {
+        throw std::invalid_argument("QuickPay PQ private key must be 32 bytes");
+    }
+    std::vector<Digest32> tree = pq_build_merkle_tree_n(private_key, QuantumHashSignatureScheme::LEAF_COUNT);
+    std::vector<uint8_t> out(33);
+    out[0] = 0x03;
+    std::memcpy(out.data() + 1, tree[1].data(), 32);
+    return out;
+}
+
+std::vector<uint8_t> derive_pq_expanded_public_key(const std::vector<uint8_t>& private_key) {
+    if (private_key.size() != 32) {
+        throw std::invalid_argument("QuickPay PQ private key must be 32 bytes");
+    }
+    std::vector<Digest32> tree = pq_build_merkle_tree_n(private_key, QuantumExpandedSignatureScheme::LEAF_COUNT);
+    std::vector<uint8_t> out(33);
+    out[0] = 0x04;
+    std::memcpy(out.data() + 1, tree[1].data(), 32);
+    return out;
+}
+
+bool is_pq_pubkey_hex(const std::string& pubkey_hex) {
+    return pubkey_hex.size() == 66 && pubkey_hex[0] == '0' && pubkey_hex[1] == '3' && is_valid_hex(pubkey_hex);
+}
+
+bool is_pq_expanded_pubkey_hex(const std::string& pubkey_hex) {
+    return pubkey_hex.size() == 66 && pubkey_hex[0] == '0' && pubkey_hex[1] == '4' && is_valid_hex(pubkey_hex);
+}
+
+bool is_any_pq_pubkey_hex(const std::string& pubkey_hex) {
+    return is_pq_pubkey_hex(pubkey_hex) || is_pq_expanded_pubkey_hex(pubkey_hex);
+}
+
+size_t pq_leaf_capacity_for_pubkey(const std::string& pubkey_hex) {
+    if (is_pq_expanded_pubkey_hex(pubkey_hex)) return QuantumExpandedSignatureScheme::LEAF_COUNT;
+    if (is_pq_pubkey_hex(pubkey_hex)) return QuantumHashSignatureScheme::LEAF_COUNT;
+    return 0;
+}
+
+std::optional<uint32_t> extract_pq_leaf_index(const std::string& sig_hex) {
+    if (sig_hex.size() < QuantumHashSignatureScheme::SIG_HEX_LEN) {
+        return std::nullopt;
+    }
+    try {
+        std::vector<uint8_t> raw = hex_to_bytes(sig_hex.substr(0, 8));
+        if (raw.size() != 4) return std::nullopt;
+        uint32_t leaf = pq_read_le32(raw.data());
+        if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) {
+            return std::nullopt;
+        }
+        return leaf;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<uint32_t> extract_pq_leaf_index_for_pubkey(const std::string& pubkey_hex,
+                                                         const std::string& sig_hex) {
+    const size_t cap = pq_leaf_capacity_for_pubkey(pubkey_hex);
+    if (cap == 0) return std::nullopt;
+    const size_t need_len = is_pq_expanded_pubkey_hex(pubkey_hex)
+        ? QuantumExpandedSignatureScheme::SIG_HEX_LEN
+        : QuantumHashSignatureScheme::SIG_HEX_LEN;
+    if (sig_hex.size() < need_len) return std::nullopt;
+    try {
+        std::vector<uint8_t> raw = hex_to_bytes(sig_hex.substr(0, 8));
+        if (raw.size() != 4) return std::nullopt;
+        uint32_t leaf = pq_read_le32(raw.data());
+        if (leaf >= cap) return std::nullopt;
+        return leaf;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::string QuantumHashSignatureScheme::sign(const std::vector<uint8_t>& private_key,
+                                             const std::vector<uint8_t>& message) const {
+    Digest32 h = sha3_256(message);
+    uint32_t leaf_idx = pq_read_le32(h.data()) % static_cast<uint32_t>(LEAF_COUNT);
+    return sign_with_leaf(private_key, message, leaf_idx);
+}
+
+std::string QuantumHashSignatureScheme::sign_with_leaf(const std::vector<uint8_t>& private_key,
+                                                       const std::vector<uint8_t>& message,
+                                                       uint32_t leaf_idx) const {
+    return pq_sign_with_leaf_depth(private_key, message, leaf_idx, TREE_DEPTH);
+}
+
+bool QuantumHashSignatureScheme::verify(const std::string& pubkey_hex,
+                                        const std::vector<uint8_t>& message,
+                                        const std::string& sig_hex) const {
+    return is_pq_pubkey_hex(pubkey_hex) && pq_verify_depth(pubkey_hex, message, sig_hex, 0x03, TREE_DEPTH);
+}
+
+std::string QuantumExpandedSignatureScheme::sign(const std::vector<uint8_t>& private_key,
+                                                 const std::vector<uint8_t>& message) const {
+    Digest32 h = sha3_256(message);
+    uint32_t leaf_idx = pq_read_le32(h.data()) % static_cast<uint32_t>(LEAF_COUNT);
+    return sign_with_leaf(private_key, message, leaf_idx);
+}
+
+std::string QuantumExpandedSignatureScheme::sign_with_leaf(const std::vector<uint8_t>& private_key,
+                                                           const std::vector<uint8_t>& message,
+                                                           uint32_t leaf_idx) const {
+    return pq_sign_with_leaf_depth(private_key, message, leaf_idx, TREE_DEPTH);
+}
+
+bool QuantumExpandedSignatureScheme::verify(const std::string& pubkey_hex,
+                                            const std::vector<uint8_t>& message,
+                                            const std::string& sig_hex) const {
+    return is_pq_expanded_pubkey_hex(pubkey_hex) && pq_verify_depth(pubkey_hex, message, sig_hex, 0x04, TREE_DEPTH);
+}
+
 const ISignatureScheme& default_signature_scheme() {
     static const Ed25519SignatureScheme instance;
     return instance;
@@ -1060,6 +1140,11 @@ const ISignatureScheme& default_signature_scheme() {
 
 const QuantumHashSignatureScheme& quantum_signature_scheme() {
     static const QuantumHashSignatureScheme instance;
+    return instance;
+}
+
+const QuantumExpandedSignatureScheme& quantum_expanded_signature_scheme() {
+    static const QuantumExpandedSignatureScheme instance;
     return instance;
 }
 

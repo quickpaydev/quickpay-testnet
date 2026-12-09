@@ -430,7 +430,12 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         JsonObject res;
         res["address"] = JsonValue(addr);
         if (!pubkey_out.empty()) res["pubkey"] = JsonValue(pubkey_out);
-        res["balance"] = JsonValue(node_.balance_of(addr).to_string());
+        const Decimal confirmed = node_.balance_of(addr);
+        const Decimal pending_out = node_.pending_outgoing_of(addr);
+        const Decimal available = (confirmed > pending_out) ? (confirmed - pending_out) : Decimal();
+        res["balance"] = JsonValue(available.to_string());
+        res["confirmed_balance"] = JsonValue(confirmed.to_string());
+        res["pending_outgoing"] = JsonValue(pending_out.to_string());
         res["immature_balance"] = JsonValue(node_.immature_balance_of(addr).to_string());
         res["nonce"] = JsonValue(node_.nonce_of(addr));
         res["pending_nonce"] = JsonValue(node_.nonce_of(addr));
@@ -514,7 +519,12 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         JsonObject res;
         res["address"] = JsonValue(addr);
         if (!pubkey_out.empty()) res["pubkey"] = JsonValue(pubkey_out);
-        res["balance"] = JsonValue(node_.balance_of(addr).to_string());
+        const Decimal confirmed = node_.balance_of(addr);
+        const Decimal pending_out = node_.pending_outgoing_of(addr);
+        const Decimal available = (confirmed > pending_out) ? (confirmed - pending_out) : Decimal();
+        res["balance"] = JsonValue(available.to_string());
+        res["confirmed_balance"] = JsonValue(confirmed.to_string());
+        res["pending_outgoing"] = JsonValue(pending_out.to_string());
         res["immature_balance"] = JsonValue(node_.immature_balance_of(addr).to_string());
         res["nonce"] = JsonValue(node_.nonce_of(addr));
         res["pending_nonce"] = JsonValue(node_.nonce_of(addr));
@@ -523,6 +533,10 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
             used_leaves_arr.emplace_back(static_cast<uint64_t>(l));
         }
         res["used_pq_leaves"] = JsonValue(std::move(used_leaves_arr));
+        res["pq_leaf_db_healthy"] = JsonValue(node_.is_pq_leaf_db_healthy());
+        if (!node_.is_pq_leaf_db_healthy()) {
+            res["pq_leaf_db_error"] = JsonValue(node_.pq_leaf_db_error());
+        }
         res["transactions"] = JsonValue(std::move(arr));
         res["tx_count"] = JsonValue(static_cast<uint64_t>(records.size()));
         return make_rpc_ok(id, JsonValue(std::move(res)));

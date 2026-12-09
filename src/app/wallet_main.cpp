@@ -91,13 +91,25 @@ static void record_wallet_used_leaf(const std::string& wallet_path, const std::s
 
 static int64_t next_wallet_unused_leaf(const std::string& wallet_path,
                                        const std::string& pubkey_hex,
-                                       const std::set<uint32_t>& extra_used = {}) {
+                                       const std::set<uint32_t>& extra_used = {},
+                                       bool reserve_last_for_sweep = true) {
     std::set<uint32_t> used = load_wallet_used_leaves(wallet_path, pubkey_hex);
     used.insert(extra_used.begin(), extra_used.end());
-    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+    const uint32_t total = static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT);
+    const uint32_t limit = (reserve_last_for_sweep && total > 1) ? (total - 1) : total;
+    for (uint32_t i = 0; i < limit; ++i) {
         if (used.count(i) == 0) return static_cast<int64_t>(i);
     }
     return -1;
+}
+
+static size_t wallet_remaining_leaves(const std::string& wallet_path,
+                                      const std::string& pubkey_hex,
+                                      const std::set<uint32_t>& extra_used = {}) {
+    std::set<uint32_t> used = load_wallet_used_leaves(wallet_path, pubkey_hex);
+    used.insert(extra_used.begin(), extra_used.end());
+    const size_t total = QuantumHashSignatureScheme::LEAF_COUNT;
+    return (used.size() >= total) ? 0 : (total - used.size());
 }
 
 static std::set<uint32_t> fetch_rpc_used_pq_leaves(const std::string& host,
@@ -338,6 +350,7 @@ static void print_usage() {
               << "  balance [address|label]                    Query balance (or total wallet balance)\n"
               << "  send <from_addr|label> <to_qkh> <amt> [fee]\n"
               << "                                             Sign & broadcast P2PTxQKH via RPC\n"
+              << "  sweep <from_addr|label>                    Create new address & sweep full balance (uses reserved #127)\n"
               << "  sign-tx <from_addr|label> <to_qkh> <amt> <fee> <nonce>\n"
               << "                                             Sign P2PTxQKH offline (prints JSON)\n"
               << "  qr-create <from|label> <to> <amt> <fee> <out.bmp> [nonce]\n"
@@ -450,6 +463,7 @@ int main(int argc, char* argv[]) {
             auto entries = load_wallet(wallet_path, passphrase);
             for (const auto& e : entries) {
                 std::cout << e.address << "  label=" << (e.label.empty() ? "-" : e.label);
+                std::set<uint32_t> chain_used;
                 if (live) {
                     JsonObject p;
                     p["address"] = JsonValue(e.address);
@@ -457,6 +471,14 @@ int main(int argc, char* argv[]) {
                     const auto& res = r.as_object().at("result").as_object();
                     std::cout << "  balance=" << res.at("balance").as_string()
                               << "  nonce=" << res.at("nonce").as_int();
+                    chain_used = fetch_rpc_used_pq_leaves(host, port, token, e.address);
+                }
+                if (is_pq_pubkey_hex(e.pubkey_hex)) {
+                    size_t rem = wallet_remaining_leaves(wallet_path, e.pubkey_hex, chain_used);
+                    std::cout << "  leaves=" << rem << "/" << QuantumHashSignatureScheme::LEAF_COUNT;
+                    if (rem <= 1) std::cout << " [SWEEP_NOW]";
+                    else if (rem <= 5) std::cout << " [CRITICAL]";
+                    else if (rem <= 20) std::cout << " [LOW]";
                 }
                 std::cout << "\n";
             }
@@ -568,8 +590,18 @@ int main(int argc, char* argv[]) {
             int64_t leaf = -1;
             if (is_pq_pubkey_hex(e->pubkey_hex)) {
                 auto chain_used = fetch_rpc_used_pq_leaves(host, port, token, e->address);
-                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used);
-                if (leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
+                size_t rem = wallet_remaining_leaves(wallet_path, e->pubkey_hex, chain_used);
+                if (rem <= 20 && rem > 1) {
+                    std::cerr << "WARNING: Only " << rem << " / " << QuantumHashSignatureScheme::LEAF_COUNT
+                              << " WOTS+ signatures remaining for " << e->address << ". Run 'sweep' soon.\n";
+                }
+                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used, true);
+                if (leaf < 0) {
+                    if (next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used, false) >= 0) {
+                        throw std::runtime_error("Only reserved sweep leaf (#127) remains. Run 'quickpay_wallet sweep " + e->address + "' to rotate funds.");
+                    }
+                    throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
+                }
             }
             tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), leaf);
             if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
@@ -637,6 +669,58 @@ int main(int argc, char* argv[]) {
                 return 1;
             }
             std::cout << resp.as_object().at("result").as_object().at("tx_id").as_string() << "\n";
+            return 0;
+        }
+
+        if (cmd == "sweep" && pos.size() >= 2) {
+            auto entries = load_wallet(wallet_path, passphrase);
+            const WalletEntry* e = find_entry(entries, pos[1]);
+            if (!e) throw std::runtime_error("Source address not found in wallet: " + pos[1]);
+            std::vector<uint8_t> priv_bytes = hex_to_bytes(e->privkey_hex);
+            int64_t leaf = -1;
+            if (is_pq_pubkey_hex(e->pubkey_hex)) {
+                auto chain_used = fetch_rpc_used_pq_leaves(host, port, token, e->address);
+                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used, false);
+                if (leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
+            }
+            JsonObject bp;
+            bp["address"] = JsonValue(e->address);
+            JsonValue br = call_rpc("getbalance", bp);
+            const auto& bo = br.as_object().at("result").as_object();
+            Decimal spendable = Decimal::parse(bo.at("balance").as_string());
+            uint64_t nonce = static_cast<uint64_t>(bo.at("nonce").as_int());
+            JsonObject ep;
+            ep["blocks"] = JsonValue(1);
+            ep["weight"] = JsonValue(is_pq_pubkey_hex(e->pubkey_hex) ? 5000 : 320);
+            Decimal fee = Decimal::parse(call_rpc("estimatefee", ep).as_object().at("result").as_object().at("estimated_fee").as_string());
+            if (spendable <= fee) {
+                throw std::runtime_error("Spendable balance does not cover sweep fee (" + fee.to_string() + " QP)");
+            }
+            auto new_priv = generate_random_privkey();
+            auto new_pub = derive_proto_pubkey(new_priv);
+            std::string new_addr = derive_qkh_address(new_pub);
+            std::string new_label = e->label.empty() ? "Rotated Address" : (e->label + " (Rotated)");
+            const std::string from_addr = e->address;
+            const std::string from_pub = e->pubkey_hex;
+            entries.push_back({new_label, new_addr, bytes_to_hex(new_pub), bytes_to_hex(new_priv)});
+            save_wallet(wallet_path, entries, passphrase);
+
+            P2PTxQKH tx;
+            tx.from = from_addr;
+            tx.to = new_addr;
+            tx.amount = spendable - fee;
+            tx.fee = fee;
+            tx.nonce = nonce;
+            tx.script = is_pq_pubkey_hex(from_pub) ? "76a91403" : "76a91400";
+            tx.pubkey = from_pub;
+            tx.sign(priv_bytes, default_signature_scheme(), leaf);
+            if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
+
+            JsonObject sp;
+            sp["tx"] = JsonValue(tx.to_json_object());
+            JsonValue sr = call_rpc("sendrawtransaction", sp);
+            std::cout << "Swept " << tx.amount.to_string() << " QP to " << new_addr << "\n"
+                      << "TxID: " << sr.as_object().at("result").as_object().at("tx_id").as_string() << "\n";
             return 0;
         }
 

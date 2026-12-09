@@ -733,6 +733,7 @@ private:
     QLabel* immature_lbl_ = nullptr;
     QLabel* total_lbl_ = nullptr;
     QLabel* nonce_lbl_ = nullptr;
+    QLabel* leaf_gauge_lbl_ = nullptr;
     QLabel* wallet_sec_lbl_ = nullptr;
     QPushButton* lock_wallet_btn_ = nullptr;
     QTableWidget* recent_tx_table_ = nullptr;
@@ -741,6 +742,8 @@ private:
     QLabel* cc_spendable_lbl_ = nullptr;
     QLabel* cc_immature_lbl_ = nullptr;
     QLabel* cc_nonce_lbl_ = nullptr;
+    QLabel* cc_leaves_lbl_ = nullptr;
+    QPushButton* sweep_rotate_btn_ = nullptr;
     QCheckBox* cc_manual_nonce_chk_ = nullptr;
     QLineEdit* cc_manual_nonce_edit_ = nullptr;
     QLineEdit* send_to_edit_ = nullptr;
@@ -795,6 +798,7 @@ private:
     std::vector<GuiWalletEntry> wallet_entries_;
     std::vector<JsonObject> recent_tx_cache_;
     std::atomic<bool> refresh_in_flight_{false};
+    std::atomic<bool> refresh_pending_{false};
     std::atomic<bool> node_op_in_flight_{false};
     std::atomic<bool> shutting_down_{false};
     std::atomic<uint64_t> qr_gen_seq_{0};
@@ -966,12 +970,48 @@ private:
         } catch (...) {}
     }
 
-    int64_t next_unused_pq_leaf(const std::string& pubkey_hex) const {
+    size_t remaining_pq_leaves(const std::string& pubkey_hex) const {
+        if (!is_pq_pubkey_hex(pubkey_hex)) return 0;
         std::set<uint32_t> used = load_used_pq_leaves(pubkey_hex);
-        for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+        const size_t total = QuantumHashSignatureScheme::LEAF_COUNT;
+        return (used.size() >= total) ? 0 : (total - used.size());
+    }
+
+    int64_t next_unused_pq_leaf(const std::string& pubkey_hex, bool reserve_last_for_sweep = true) const {
+        std::set<uint32_t> used = load_used_pq_leaves(pubkey_hex);
+        const uint32_t total = static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT);
+        const uint32_t limit = (reserve_last_for_sweep && total > 1) ? (total - 1) : total;
+        for (uint32_t i = 0; i < limit; ++i) {
             if (used.count(i) == 0) return static_cast<int64_t>(i);
         }
         return -1;
+    }
+
+    void update_leaf_gauge_label(QLabel* lbl, const GuiWalletEntry* e, bool hero_style) const {
+        if (!lbl) return;
+        if (!e || !is_pq_pubkey_hex(e->pubkey_hex)) {
+            lbl->setText("N/A (Legacy)");
+            lbl->setStyleSheet("");
+            return;
+        }
+        const size_t total = QuantumHashSignatureScheme::LEAF_COUNT;
+        const size_t rem = remaining_pq_leaves(e->pubkey_hex);
+        if (rem == 0) {
+            lbl->setText("0 / 128 EXHAUSTED");
+            lbl->setStyleSheet("color: #EF4444; font-weight: 700;");
+        } else if (rem == 1) {
+            lbl->setText("1 / 128 (SWEEP ONLY)");
+            lbl->setStyleSheet("color: #EF4444; font-weight: 700;");
+        } else if (rem <= 5) {
+            lbl->setText(QString::number(rem) + " / " + QString::number(total) + " CRITICAL (Sweep Soon)");
+            lbl->setStyleSheet("color: #F87171; font-weight: 700;");
+        } else if (rem <= 20) {
+            lbl->setText(QString::number(rem) + " / " + QString::number(total) + " LOW");
+            lbl->setStyleSheet("color: #F59E0B; font-weight: 700;");
+        } else {
+            lbl->setText(QString::number(rem) + " / " + QString::number(total) + " (1 reserved sweep)");
+            lbl->setStyleSheet(hero_style ? "color: #34D399; font-weight: 600;" : "color: #10B981; font-weight: 600;");
+        }
     }
 
     void load_settings() {
@@ -1974,6 +2014,8 @@ private:
         populate(send_from_combo_);
         populate(qr_from_combo_);
         populate(qr_accept_combo_);
+        update_leaf_gauge_label(leaf_gauge_lbl_, find_wallet_entry(active_addr_combo_->currentData().toString().toStdString()), true);
+        update_coin_control_info();
     }
 
     const GuiWalletEntry* find_wallet_entry(const std::string& addr) const {
@@ -1985,6 +2027,7 @@ private:
 
     void update_coin_control_info() {
         QString addr = send_from_combo_->currentData().toString();
+        update_leaf_gauge_label(cc_leaves_lbl_, find_wallet_entry(addr.toStdString()), false);
         if (addr.isEmpty()) {
             cached_cc_spendable_ = Decimal();
             cached_cc_immature_ = Decimal();
@@ -2003,6 +2046,12 @@ private:
             cc_spendable_lbl_->setText(format_qp_amount(cached_cc_spendable_));
             cc_immature_lbl_->setText(format_qp_amount(cached_cc_immature_));
             cc_nonce_lbl_->setText(QString::number(bo.at("nonce").as_int()));
+            if (const GuiWalletEntry* e = find_wallet_entry(addr.toStdString())) {
+                if (is_pq_pubkey_hex(e->pubkey_hex)) {
+                    sync_used_pq_leaves_from_rpc(addr.toStdString(), e->pubkey_hex);
+                    update_leaf_gauge_label(cc_leaves_lbl_, e, false);
+                }
+            }
         } catch (...) {
         }
     }
@@ -2051,6 +2100,7 @@ private:
         make_stat("SPENDABLE", spendable_lbl_, "0.00000000 QP");
         make_stat("IMMATURE (MINING)", immature_lbl_, "0.00000000 QP");
         make_stat("ACCOUNT NONCE", nonce_lbl_, "0");
+        make_stat("WOTS+ LEAVES", leaf_gauge_lbl_, "128 / 128");
         stats_row->addStretch(1);
         hero_lay->addLayout(stats_row);
 
@@ -2244,6 +2294,11 @@ private:
         cc_spendable_lbl_ = new QLabel("0.00000000 QP");
         cc_immature_lbl_ = new QLabel("0.00000000 QP");
         cc_nonce_lbl_ = new QLabel("0");
+        cc_leaves_lbl_ = new QLabel("128 / 128");
+        sweep_rotate_btn_ = new QPushButton("Sweep & Rotate to New Address");
+        auto* leaves_row = new QHBoxLayout();
+        leaves_row->addWidget(cc_leaves_lbl_, 1);
+        leaves_row->addWidget(sweep_rotate_btn_);
         auto* nonce_row = new QHBoxLayout();
         cc_manual_nonce_chk_ = new QCheckBox("Override Nonce");
         cc_manual_nonce_edit_ = new QLineEdit();
@@ -2256,6 +2311,7 @@ private:
         cc_form->addRow("Available Spendable:", cc_spendable_lbl_);
         cc_form->addRow("Immature Reward:", cc_immature_lbl_);
         cc_form->addRow("Confirmed Nonce:", cc_nonce_lbl_);
+        cc_form->addRow("WOTS+ Signatures:", leaves_row);
         cc_form->addRow("Nonce Control:", nonce_row);
         lay->addWidget(cc_box);
 
@@ -2377,6 +2433,80 @@ private:
             refresh_fee_estimate();
         });
 
+        connect(sweep_rotate_btn_, &QPushButton::clicked, this, [this]() {
+            try {
+                if (!ensure_wallet_unlocked()) return;
+                std::string from_addr = send_from_combo_->currentData().toString().toStdString();
+                const GuiWalletEntry* e = find_wallet_entry(from_addr);
+                if (!e) throw std::runtime_error("Select a source address to sweep");
+                std::string from_net_addr = display_address_for_network(*e);
+                const bool is_pq = is_pq_pubkey_hex(e->pubkey_hex);
+                int64_t pq_leaf = -1;
+                if (is_pq) {
+                    sync_used_pq_leaves_from_rpc(from_net_addr, e->pubkey_hex);
+                    pq_leaf = next_unused_pq_leaf(e->pubkey_hex, false);
+                    if (pq_leaf < 0) {
+                        throw std::runtime_error("All 128 WOTS+ leaves are already exhausted for this address.");
+                    }
+                }
+                JsonObject bp;
+                bp["address"] = JsonValue(from_net_addr);
+                JsonValue bval = rpc_call("getbalance", bp);
+                const auto& bo = bval.as_object();
+                Decimal spendable = Decimal::parse(bo.at("balance").as_string());
+                uint64_t nonce = static_cast<uint64_t>(bo.at("nonce").as_int());
+                int est_weight = is_pq ? 5000 : 320;
+                JsonObject ep;
+                ep["blocks"] = JsonValue(1);
+                ep["weight"] = JsonValue(est_weight);
+                Decimal fee = Decimal::parse(rpc_call("estimatefee", ep).as_object().at("estimated_fee").as_string());
+                if (spendable <= fee) {
+                    throw std::runtime_error("Spendable balance (" + spendable.to_string() + " QP) does not cover sweep fee (" + fee.to_string() + " QP)");
+                }
+                Decimal sweep_amt = spendable - fee;
+                if (QMessageBox::question(this, "Sweep & Rotate Quantum Address",
+                    QString::fromStdString("Create a fresh 128-leaf quantum address and sweep all spendable funds?\n\n"
+                                           "From: " + from_net_addr + "\n"
+                                           "Sweep Amount: " + sweep_amt.to_string() + " QP\n"
+                                           "Fee: " + fee.to_string() + " QP\n"
+                                           "Using Leaf: #" + std::to_string(pq_leaf)),
+                    QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) != QMessageBox::Yes) {
+                    return;
+                }
+                auto new_priv = gui_random_privkey();
+                auto new_pub = derive_pq_public_key(new_priv);
+                std::string new_addr = derive_qkh_address(new_pub, address_prefix_byte());
+                std::string new_label = e->label.empty() ? "Rotated Address" : (e->label + " (Rotated)");
+                wallet_entries_.push_back({new_label, new_addr, bytes_to_hex(new_pub), bytes_to_hex(new_priv)});
+                save_all_wallets();
+
+                P2PTxQKH tx;
+                tx.from = from_net_addr;
+                tx.to = new_addr;
+                tx.amount = sweep_amt;
+                tx.fee = fee;
+                tx.nonce = nonce;
+                tx.script = is_pq ? "76a91403" : "76a91400";
+                tx.pubkey = e->pubkey_hex;
+                tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), pq_leaf);
+                if (is_pq && pq_leaf >= 0) record_used_pq_leaf(e->pubkey_hex, static_cast<uint32_t>(pq_leaf));
+
+                JsonObject sp;
+                sp["tx"] = JsonValue(tx.to_json_object());
+                JsonValue res = rpc_call("sendrawtransaction", sp);
+                std::string txid = res.as_object().at("tx_id").as_string();
+                reload_wallet_combos();
+                int idx = active_addr_combo_->findData(QString::fromStdString(new_addr));
+                if (idx >= 0) active_addr_combo_->setCurrentIndex(idx);
+                int sidx = send_from_combo_->findData(QString::fromStdString(new_addr));
+                if (sidx >= 0) send_from_combo_->setCurrentIndex(sidx);
+                refresh_all();
+                QMessageBox::information(this, "Sweep & Rotation Complete",
+                    QString::fromStdString("Swept " + sweep_amt.to_string() + " QP to new address:\n" + new_addr + "\n\nTxID:\n" + txid));
+            } catch (const std::exception& ex) {
+                QMessageBox::critical(this, "Sweep & Rotate Error", ex.what());
+            }
+        });
         connect(send_btn, &QPushButton::clicked, this, [this]() {
             try {
                 if (!ensure_wallet_unlocked()) return;
@@ -2418,8 +2548,11 @@ private:
                 int64_t pq_leaf = -1;
                 if (is_pq) {
                     sync_used_pq_leaves_from_rpc(from_net_addr, e->pubkey_hex);
-                    pq_leaf = next_unused_pq_leaf(e->pubkey_hex);
+                    pq_leaf = next_unused_pq_leaf(e->pubkey_hex, true);
                     if (pq_leaf < 0) {
+                        if (next_unused_pq_leaf(e->pubkey_hex, false) >= 0) {
+                            throw std::runtime_error("Only the reserved sweep leaf (#127) remains for this address. Click 'Sweep & Rotate to New Address' to move your funds safely.");
+                        }
                         throw std::runtime_error("All 128 WOTS+ one-time leaves for this key are exhausted. Create a new quantum address.");
                     }
                 }
@@ -2701,14 +2834,17 @@ private:
                                 }
                             }
                         } catch (...) {}
-                        for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+                        const uint32_t normal_limit = (QuantumHashSignatureScheme::LEAF_COUNT > 1)
+                            ? static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT - 1)
+                            : static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT);
+                        for (uint32_t i = 0; i < normal_limit; ++i) {
                             if (local_used.count(i) == 0) {
                                 res.used_leaf = static_cast<int64_t>(i);
                                 break;
                             }
                         }
                         if (res.used_leaf < 0) {
-                            throw std::runtime_error("All 128 WOTS+ one-time leaves for this key are exhausted. Create a new quantum address.");
+                            throw std::runtime_error("Only the reserved sweep leaf (#127) remains or all 128 leaves are used. Sweep & Rotate to a new quantum address first.");
                         }
                     }
 
@@ -3023,7 +3159,11 @@ private:
     }
 
     void refresh_all() {
-        if (shutting_down_.load() || refresh_in_flight_.exchange(true)) {
+        if (shutting_down_.load()) {
+            return;
+        }
+        if (refresh_in_flight_.exchange(true)) {
+            refresh_pending_.store(true);
             return;
         }
         const std::string host = host_edit_->text().trimmed().toStdString();
@@ -3161,14 +3301,20 @@ private:
                 return;
             }
 
-            QMetaObject::invokeMethod(this, [this, snap = std::move(snap), is_embedded, active_addr, cur_net, cur_unit]() {
+            QMetaObject::invokeMethod(this, [this, snap = std::move(snap), is_embedded, active_addr, send_from_addr, cur_net, cur_unit]() {
                 refresh_in_flight_.store(false);
                 if (shutting_down_.load()) return;
+                auto schedule_pending = [this]() {
+                    if (refresh_pending_.exchange(false) && !shutting_down_.load()) {
+                        QTimer::singleShot(0, this, [this]() { refresh_all(); });
+                    }
+                };
 
                 if (!snap.ok) {
                     sync_bar_->setRange(0, 100);
                     sync_bar_->setValue(0);
                     status_label_->setText(QString::fromStdString(std::string("Disconnected: ") + snap.err));
+                    schedule_pending();
                     return;
                 }
 
@@ -3179,6 +3325,7 @@ private:
                     sync_bar_->setValue(0);
                     status_label_->setText(QString::fromStdString(
                         "Network mismatch (node is " + node_net + ", selected is " + cur_net + ")"));
+                    schedule_pending();
                     return;
                 }
                 std::string status =
@@ -3200,7 +3347,7 @@ private:
                 cached_total_ = snap.total_wallet;
                 total_lbl_->setText(format_qp_amount(cached_total_));
 
-                if (snap.has_active) {
+                if (snap.has_active && active_addr == active_addr_combo_->currentData().toString().toStdString()) {
                     try {
                         cached_spendable_ = Decimal::parse(snap.active_bal);
                         cached_immature_ = Decimal::parse(snap.active_imm);
@@ -3208,6 +3355,7 @@ private:
                     spendable_lbl_->setText(format_qp_amount(cached_spendable_));
                     immature_lbl_->setText(format_qp_amount(cached_immature_));
                     nonce_lbl_->setText(QString::number(snap.active_nonce));
+                    update_leaf_gauge_label(leaf_gauge_lbl_, find_wallet_entry(active_addr), true);
 
                     if (snap.txs_updated) {
                         if (cached_pickaxe_icon_.isNull()) {
@@ -3235,7 +3383,7 @@ private:
                     }
                 }
 
-                if (snap.has_cc) {
+                if (snap.has_cc && send_from_addr == send_from_combo_->currentData().toString().toStdString()) {
                     try {
                         cached_cc_spendable_ = Decimal::parse(snap.cc_bal);
                         cached_cc_immature_ = Decimal::parse(snap.cc_imm);
@@ -3243,6 +3391,7 @@ private:
                     cc_spendable_lbl_->setText(format_qp_amount(cached_cc_spendable_));
                     cc_immature_lbl_->setText(format_qp_amount(cached_cc_immature_));
                     cc_nonce_lbl_->setText(QString::number(snap.cc_nonce));
+                    update_leaf_gauge_label(cc_leaves_lbl_, find_wallet_entry(send_from_addr), false);
                 }
 
                 last_ui_height_ = o.at("height").as_int();
@@ -3283,6 +3432,7 @@ private:
                         nw_peers_table_->setItem(i, 5, new QTableWidgetItem(QString::number(po.at("misbehavior_score").as_int())));
                     }
                 }
+                schedule_pending();
             }, Qt::QueuedConnection);
         }).detach();
     }

@@ -123,11 +123,40 @@ public:
                 const std::string& sig_hex) const override;
 };
 
+class QuantumExpandedSignatureScheme final : public ISignatureScheme {
+public:
+    static constexpr size_t WOTS_CHAINS = QuantumHashSignatureScheme::WOTS_CHAINS;
+    static constexpr size_t WOTS_MAX_STEPS = QuantumHashSignatureScheme::WOTS_MAX_STEPS;
+    static constexpr size_t TREE_DEPTH = 10;
+    static constexpr size_t LEAF_COUNT = (1ULL << TREE_DEPTH); // 1024 OTS keys per root
+    static constexpr size_t SIG_HEX_LEN = 8 + (WOTS_CHAINS * 64) + (TREE_DEPTH * 64); // 4936 hex chars
+
+    std::string name() const override { return "QP-PQ-SHA3-1024"; }
+
+    std::string sign(const std::vector<uint8_t>& private_key,
+                     const std::vector<uint8_t>& message) const override;
+
+    std::string sign_with_leaf(const std::vector<uint8_t>& private_key,
+                               const std::vector<uint8_t>& message,
+                               uint32_t leaf_idx) const;
+
+    bool verify(const std::string& pubkey_hex,
+                const std::vector<uint8_t>& message,
+                const std::string& sig_hex) const override;
+};
+
 std::vector<uint8_t> derive_pq_public_key(const std::vector<uint8_t>& private_key);
+std::vector<uint8_t> derive_pq_expanded_public_key(const std::vector<uint8_t>& private_key);
 bool is_pq_pubkey_hex(const std::string& pubkey_hex);
+bool is_pq_expanded_pubkey_hex(const std::string& pubkey_hex);
+bool is_any_pq_pubkey_hex(const std::string& pubkey_hex);
+size_t pq_leaf_capacity_for_pubkey(const std::string& pubkey_hex);
 std::optional<uint32_t> extract_pq_leaf_index(const std::string& sig_hex);
+std::optional<uint32_t> extract_pq_leaf_index_for_pubkey(const std::string& pubkey_hex,
+                                                         const std::string& sig_hex);
 
 const ISignatureScheme& default_signature_scheme();
 const QuantumHashSignatureScheme& quantum_signature_scheme();
+const QuantumExpandedSignatureScheme& quantum_expanded_signature_scheme();
 
 }

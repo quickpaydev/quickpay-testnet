@@ -996,6 +996,186 @@ static void test_adversarial_security_hardening() {
     assert(chain.submit_block(b8).valid);
 }
 
+static void test_v7_network_replay_isolation() {
+    // 1. Protocol v7 MUST remain unactivated by default
+    assert(!is_protocol_active("00", 10000000ULL, 7));
+    assert(!is_protocol_active("01", 10000000ULL, 7));
+    assert(!is_protocol_active("02", 10000000ULL, 7));
+
+    std::vector<uint8_t> sk_a(32, 0x91);
+    std::vector<uint8_t> pk_a = derive_pq_public_key(sk_a);
+    std::vector<uint8_t> sk_b(32, 0x92);
+    std::vector<uint8_t> pk_b = derive_pq_public_key(sk_b);
+
+    std::string reg_a = derive_qkh_address(pk_a, 0x78);
+    std::string reg_b = derive_qkh_address(pk_b, 0x78);
+    std::string main_a = derive_qkh_address(pk_a, 0x3a);
+    std::string main_b = derive_qkh_address(pk_b, 0x3a);
+
+    // 2. Network-bound signing & QPQR-R dual-party binding (Regtest "02" vs Testnet "01" vs Mainnet "00")
+    P2PTxQKH tx_reg;
+    tx_reg.from = reg_a;
+    tx_reg.to = reg_b;
+    tx_reg.amount = Decimal::parse("3.00000000");
+    tx_reg.fee = Decimal::parse("0.01000000");
+    tx_reg.nonce = 0;
+    tx_reg.script = "76a91403";
+    tx_reg.pubkey = bytes_to_hex(pk_a);
+    tx_reg.sign_for_network(sk_a, "02", default_signature_scheme(), 0);
+    assert(tx_reg.verify_signature_for_network("02", true));
+    assert(!tx_reg.verify_signature_for_network("01", true)); // Regtest TX rejected on Testnet!
+    assert(!tx_reg.verify_signature_for_network("00", true)); // Rejected on Mainnet!
+    assert(!tx_reg.verify_signature_for_network("99", true)); // Invalid network rejected!
+
+    P2PTxQKH tx_test = tx_reg;
+    tx_test.sign_for_network(sk_a, "01", default_signature_scheme(), 1);
+    assert(tx_test.verify_signature_for_network("01", true));
+    assert(!tx_test.verify_signature_for_network("02", true)); // Testnet TX rejected on Regtest!
+
+    P2PTxQKH tx_main;
+    tx_main.from = main_a;
+    tx_main.to = main_b;
+    tx_main.amount = Decimal::parse("3.00000000");
+    tx_main.fee = Decimal::parse("0.01000000");
+    tx_main.nonce = 0;
+    tx_main.script = "76a91403";
+    tx_main.pubkey = bytes_to_hex(pk_a);
+    tx_main.sign_for_network(sk_a, "00", default_signature_scheme(), 0);
+    assert(tx_main.verify_signature_for_network("00", true));
+    assert(!tx_main.verify_signature_for_network("01", true)); // Mainnet TX cannot replay on Testnet!
+
+    // QPQR-R dual-signature network binding
+    P2PTxQKH qr_test;
+    qr_test.from = reg_a;
+    qr_test.to = reg_b;
+    qr_test.amount = Decimal::parse("1.50000000");
+    qr_test.fee = Decimal::parse("0.01000000");
+    qr_test.nonce = 0;
+    qr_test.script = P2PTxQKH::QR_MUTUAL_SCRIPT;
+    qr_test.pubkey = bytes_to_hex(pk_a);
+    qr_test.sign_for_network(sk_a, "01", default_signature_scheme(), 2);
+
+    // Mismatched recipient counter-sign network ("02" on "01" payer sig) MUST throw
+    bool mismatch_threw = false;
+    try {
+        qr_test.counter_sign_recipient_for_network(sk_b, bytes_to_hex(pk_b), "02", default_signature_scheme(), 0);
+    } catch (const std::invalid_argument&) {
+        mismatch_threw = true;
+    }
+    assert(mismatch_threw);
+
+    // Valid matching Testnet "01" counter-sign binds BOTH parties to "01"
+    qr_test.counter_sign_recipient_for_network(sk_b, bytes_to_hex(pk_b), "01", default_signature_scheme(), 0);
+    assert(qr_test.verify_signature_for_network("01", true));
+    assert(!qr_test.verify_signature_for_network("02", true));
+
+    // 3. Explicit v7 activation boundary preserves historical v6 blocks & enforces v7 from activation height
+    QuickPayChain chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
+    assert(!chain.is_v7_active_at(100));
+    chain.set_v7_activation_height(8);
+    assert(!chain.is_v7_active_at(7));
+    assert(chain.is_v7_active_at(8));
+
+    uint64_t t0 = 1764835200ULL;
+    chain.create_genesis(reg_a, Decimal::parse("100.00000000"), "0", t0);
+    for (uint64_t h = 1; h <= 6; ++h) {
+        Block b = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + h * 10,
+                              reg_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+        assert(chain.submit_block(b).valid);
+    }
+
+    // Height 7 (pre-v7): historical v6 unbound TX accepted cleanly
+    P2PTxQKH v6_tx = tx_reg;
+    v6_tx.sign(sk_a, default_signature_scheme(), 3);
+    Block b7 = Block::mine("02", "1", 7, chain.tip().header.block_hash, t0 + 70,
+                           reg_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {v6_tx});
+    assert(chain.submit_block(b7).valid);
+
+    // Height 8 (v7 active): Mempool & chain reject v6 unbound TX & Testnet TX, accept Regtest v7 TX!
+    Mempool mp(100);
+    P2PTxQKH v6_tx2 = v6_tx;
+    v6_tx2.nonce = 1;
+    v6_tx2.sign(sk_a, default_signature_scheme(), 4);
+    assert(!mp.add_tx(v6_tx2, chain).accepted);
+
+    P2PTxQKH test_tx2 = tx_test;
+    test_tx2.nonce = 1;
+    test_tx2.sign_for_network(sk_a, "01", default_signature_scheme(), 4);
+    assert(!mp.add_tx(test_tx2, chain).accepted);
+
+    P2PTxQKH reg_tx2 = tx_reg;
+    reg_tx2.nonce = 1;
+    reg_tx2.sign_for_network(sk_a, "02", default_signature_scheme(), 4);
+    assert(mp.add_tx(reg_tx2, chain).accepted);
+    Block b8 = Block::mine("02", "1", 8, chain.tip().header.block_hash, t0 + 80,
+                           reg_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {reg_tx2});
+    assert(chain.submit_block(b8).valid);
+}
+
+static void test_pq_expanded_1024_leaves() {
+    std::vector<uint8_t> sk_a(32, 0x31);
+    std::vector<uint8_t> sk_b(32, 0x42);
+    auto pk_a = derive_pq_expanded_public_key(sk_a);
+    auto pk_b = derive_pq_expanded_public_key(sk_b);
+    assert(pk_a.size() == 33 && pk_a[0] == 0x04);
+    assert(is_pq_expanded_pubkey_hex(bytes_to_hex(pk_a)));
+    assert(pq_leaf_capacity_for_pubkey(bytes_to_hex(pk_a)) == 1024);
+
+    // Sign & verify at leaf #0, #128 (beyond 128-leaf limit), and #1023
+    std::vector<uint8_t> msg = {'q', 'p', '-', '1', '0', '2', '4'};
+    std::string sig_128 = quantum_expanded_signature_scheme().sign_with_leaf(sk_a, msg, 128);
+    std::string sig_1023 = quantum_expanded_signature_scheme().sign_with_leaf(sk_a, msg, 1023);
+    assert(sig_128.size() == QuantumExpandedSignatureScheme::SIG_HEX_LEN);
+    assert(quantum_expanded_signature_scheme().verify(bytes_to_hex(pk_a), msg, sig_128));
+    assert(quantum_expanded_signature_scheme().verify(bytes_to_hex(pk_a), msg, sig_1023));
+    assert(!quantum_expanded_signature_scheme().verify(bytes_to_hex(pk_b), msg, sig_128));
+
+    bool threw_1024 = false;
+    try {
+        (void)quantum_expanded_signature_scheme().sign_with_leaf(sk_a, msg, 1024);
+    } catch (const std::out_of_range&) {
+        threw_1024 = true;
+    }
+    assert(threw_1024);
+
+    // Gated behind Protocol v7 activation in Mempool & ChainState
+    std::string addr_a = derive_qkh_address(pk_a, 0x78);
+    std::string addr_b = derive_qkh_address(pk_b, 0x78);
+    uint64_t t0 = 1764835200ULL;
+    QuickPayChain chain("02");
+    chain.create_genesis(addr_a, Decimal::parse("100.00000000"), "0", t0);
+    for (uint64_t h = 1; h <= 6; ++h) {
+        Block b = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+        assert(chain.submit_block(b).valid);
+    }
+
+    P2PTxQKH tx;
+    tx.from = addr_a;
+    tx.to = addr_b;
+    tx.amount = Decimal::parse("5.00000000");
+    tx.fee = Decimal::parse("0.01000000");
+    tx.nonce = 0;
+    tx.script = "76a91404";
+    tx.pubkey = bytes_to_hex(pk_a);
+    tx.sign(sk_a, default_signature_scheme(), 500);
+
+    Mempool mp(100);
+    auto pre_v7 = mp.add_tx(tx, chain);
+    assert(!pre_v7.accepted);
+
+    // Activate v7 at height 7 and sign with network binding using leaf #500
+    chain.set_v7_activation_height(7);
+    tx.sign_for_network(sk_a, "02", default_signature_scheme(), 500);
+    assert(mp.add_tx(tx, chain).accepted);
+
+    Block b7 = Block::mine("02", "1", 7, chain.tip().header.block_hash, t0 + 70,
+                           addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {tx});
+    assert(chain.submit_block(b7).valid);
+    assert(chain.is_pq_leaf_used(addr_a, 500));
+    assert(!chain.is_pq_leaf_used(addr_a, 501));
+}
+
 int main() {
     test_sha3_256_and_hash256();
     test_decimal_quantization_round_half_up();
@@ -1010,6 +1190,8 @@ int main() {
     test_audit_qp_remediations();
     test_miner_midstate_and_prefix_comparison();
     test_adversarial_security_hardening();
+    test_v7_network_replay_isolation();
+    test_pq_expanded_1024_leaves();
     std::cout << "ALL QUICKPAY UNIT & ASSERT TAMPER TESTS PASSED\n";
     return 0;
 }
