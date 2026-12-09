@@ -21,7 +21,9 @@
 #include <QFileDialog>
 #include <QFont>
 #include <QFormLayout>
+#include <QGraphicsOpacityEffect>
 #include <QGroupBox>
+#include <QPropertyAnimation>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QIcon>
@@ -436,6 +438,31 @@ static QIcon create_pickaxe_icon() {
     return QIcon(pm);
 }
 
+static QIcon create_gas_station_icon() {
+    QPixmap pm(18, 18);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    // Pump body (amber/gold matching mobile Leaf Refill tile)
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor("#F59E0B"));
+    p.drawRoundedRect(3, 3, 8, 12, 2, 2);
+    // Pump screen cutout
+    p.setBrush(QColor("#0F172A"));
+    p.drawRoundedRect(5, 5, 4, 3, 1, 1);
+    // Base
+    p.setBrush(QColor("#D97706"));
+    p.drawRoundedRect(2, 14, 10, 2, 1, 1);
+    // Hose & nozzle
+    p.setPen(QPen(QColor("#FBBF24"), 1.6, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    p.setBrush(Qt::NoBrush);
+    p.drawLine(11, 6, 14, 6);
+    p.drawLine(14, 6, 14, 12);
+    p.drawLine(14, 12, 12, 12);
+    p.drawLine(14, 4, 16, 6);
+    return QIcon(pm);
+}
+
 static QWidget* create_splash_widget(QProgressBar*& out_bar, QLabel*& out_step_lbl) {
     auto* w = new QWidget(nullptr, Qt::SplashScreen | Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
     w->setFixedSize(440, 200);
@@ -736,6 +763,8 @@ private:
     QLabel* leaf_gauge_lbl_ = nullptr;
     QLabel* wallet_sec_lbl_ = nullptr;
     QPushButton* lock_wallet_btn_ = nullptr;
+    QPushButton* leaf_refill_btn_ = nullptr;
+    QPropertyAnimation* leaf_refill_anim_ = nullptr;
     QTableWidget* recent_tx_table_ = nullptr;
 
     QComboBox* send_from_combo_ = nullptr;
@@ -2110,14 +2139,29 @@ private:
         auto* copy_addr_btn = new QPushButton("Copy Address");
         auto* export_key_btn = new QPushButton("Export Key");
         lock_wallet_btn_ = new QPushButton("Encrypt & Lock");
+        leaf_refill_btn_ = new QPushButton("Leaf Refill");
+        leaf_refill_btn_->setIcon(create_gas_station_icon());
+        leaf_refill_btn_->setIconSize(QSize(18, 18));
+        leaf_refill_btn_->setToolTip("QPL-Upgrade: Refill 128 fresh WOTS+ leaves (256 QP to miner)");
         new_addr_btn->setObjectName("HeroActionBtn");
         copy_addr_btn->setObjectName("HeroActionBtn");
         export_key_btn->setObjectName("HeroActionBtn");
         lock_wallet_btn_->setObjectName("HeroActionBtn");
+        leaf_refill_btn_->setObjectName("HeroActionBtn");
+        auto* refill_fx = new QGraphicsOpacityEffect(leaf_refill_btn_);
+        refill_fx->setOpacity(1.0);
+        leaf_refill_btn_->setGraphicsEffect(refill_fx);
+        leaf_refill_anim_ = new QPropertyAnimation(refill_fx, "opacity", this);
+        leaf_refill_anim_->setDuration(900);
+        leaf_refill_anim_->setStartValue(1.0);
+        leaf_refill_anim_->setKeyValueAt(0.5, 0.55);
+        leaf_refill_anim_->setEndValue(1.0);
+        leaf_refill_anim_->setLoopCount(-1);
         action_row->addWidget(new_addr_btn);
         action_row->addWidget(copy_addr_btn);
         action_row->addWidget(export_key_btn);
         action_row->addWidget(lock_wallet_btn_);
+        action_row->addWidget(leaf_refill_btn_);
         action_row->addStretch(1);
         hero_lay->addLayout(action_row);
 
@@ -2157,9 +2201,130 @@ private:
         });
         connect(export_key_btn, &QPushButton::clicked, this, [this]() { export_private_key(); });
         connect(lock_wallet_btn_, &QPushButton::clicked, this, [this]() { toggle_wallet_lock(); });
+        connect(leaf_refill_btn_, &QPushButton::clicked, this, [this]() { perform_qpl_leaf_refill(); });
         update_security_ui();
 
         tabs_->addTab(page, "Overview");
+    }
+
+    void perform_qpl_leaf_refill() {
+        try {
+            if (!ensure_wallet_unlocked()) return;
+            std::string active_a = active_addr_combo_->currentData().toString().toStdString();
+            const GuiWalletEntry* e = find_wallet_entry(active_a);
+            if (!e) throw std::runtime_error("Select an address first.");
+            if (!is_pq_pubkey_hex(e->pubkey_hex)) {
+                throw std::runtime_error("Leaf Refill (QPL-Upgrade) applies to 0x03 WOTS+ quantum addresses.");
+            }
+            const std::string from_net_addr = display_address_for_network(*e);
+            JsonObject info = rpc_call("getblockchaininfo").as_object();
+            const bool qpl_active = info.count("qpl_active") && info.at("qpl_active").as_bool();
+            const int64_t qpl_h = info.count("qpl_activation_height") ? info.at("qpl_activation_height").as_int() : 22450;
+            const int64_t cur_h = info.at("height").as_int();
+            if (!qpl_active) {
+                QMessageBox::information(this, "QPL-Upgrade Scheduled",
+                    QString::fromStdString("QPL-Upgrade (Leaf Refill) activates at height #" + std::to_string(qpl_h) +
+                                           " (current height #" + std::to_string(cur_h) + ")."));
+                return;
+            }
+
+            JsonObject ap;
+            ap["address"] = JsonValue(from_net_addr);
+            ap["limit"] = JsonValue(50);
+            JsonValue ar = rpc_call("getaddresstxs", ap);
+            const auto& ao = ar.as_object();
+            const uint64_t epoch = ao.count("pq_epoch") ? static_cast<uint64_t>(ao.at("pq_epoch").as_int()) : 0ULL;
+            std::vector<uint32_t> chain_leaves;
+            if (ao.count("used_pq_leaves") && ao.at("used_pq_leaves").is_array()) {
+                for (const auto& lv : ao.at("used_pq_leaves").as_array()) {
+                    if (lv.is_int() && lv.as_int() >= 0) chain_leaves.push_back(static_cast<uint32_t>(lv.as_int()));
+                }
+            }
+            if (chain_leaves.size() < P2PTxQKH::QPL_MIN_USED_LEAVES) {
+                throw std::runtime_error("Leaf Refill requires at least 10% (13/128) leaves consumed on-chain (" +
+                                         std::to_string(chain_leaves.size()) + "/128 used).");
+            }
+            std::string ref_txid;
+            if (ao.count("transactions") && ao.at("transactions").is_array()) {
+                for (const auto& tv : ao.at("transactions").as_array()) {
+                    const auto& to = tv.as_object();
+                    int64_t confs = to.at("confirmations").as_int();
+                    std::string dir = to.at("direction").as_string();
+                    std::string to_a = to.at("to").as_string();
+                    if (confs > 0 && (dir == "coinbase" || dir == "receive" || to_a == from_net_addr)) {
+                        std::string cand = to.at("tx_id").as_string();
+                        if (cand.size() == 64) {
+                            ref_txid = cand;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (ref_txid.empty()) {
+                throw std::runtime_error("No confirmed incoming or coinbase txid available for QPL-Upgrade reference.");
+            }
+            Decimal spendable = Decimal::parse(ao.at("balance").as_string());
+            uint64_t nonce = static_cast<uint64_t>(ao.at("nonce").as_int());
+            JsonObject ep;
+            ep["blocks"] = JsonValue(1);
+            ep["weight"] = JsonValue(5200);
+            Decimal fee = Decimal::parse(rpc_call("estimatefee", ep).as_object().at("estimated_fee").as_string());
+            Decimal cost = Decimal::from_raw(P2PTxQKH::QPL_UPGRADE_COST_RAW);
+            if (spendable < cost + fee) {
+                throw std::runtime_error("Insufficient spendable balance (need 256.00000000 QP + fee " +
+                                         fee.to_string() + " QP).");
+            }
+            if (QMessageBox::question(this, "QPL-Upgrade: Leaf Refill",
+                QString::fromStdString("Refill " + from_net_addr + " back to 128 fresh WOTS+ leaves (Epoch " +
+                                       std::to_string(epoch) + " -> " + std::to_string(epoch + 1) + ")?\n\n"
+                                       "Cost: 256.00000000 QP (immediate miner credit) + Fee " + fee.to_string() + " QP\n"
+                                       "Remaining old leaves will be burned; same QKH address preserved."),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes) != QMessageBox::Yes) {
+                return;
+            }
+
+            sync_used_pq_leaves_from_rpc(from_net_addr, e->pubkey_hex);
+            int64_t pq_leaf = next_unused_pq_leaf(e->pubkey_hex, false);
+            if (pq_leaf < 0) {
+                throw std::runtime_error("No unused WOTS+ leaf available to sign QPL-Upgrade.");
+            }
+            auto new_priv = gui_random_privkey();
+            auto new_pub = derive_pq_public_key(new_priv);
+            std::string new_pub_hex = bytes_to_hex(new_pub);
+            std::string new_priv_hex = bytes_to_hex(new_priv);
+
+            P2PTxQKH tx;
+            tx.from = from_net_addr;
+            tx.to = P2PTxQKH::build_qpl_upgrade_to_field(
+                network_version_tag(), from_net_addr, e->pubkey_hex, epoch, new_pub_hex, ref_txid);
+            tx.amount = cost;
+            tx.fee = fee;
+            tx.nonce = nonce;
+            tx.script = P2PTxQKH::QPL_UPGRADE_SCRIPT;
+            tx.pubkey = e->pubkey_hex;
+            tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), pq_leaf);
+
+            JsonObject sp;
+            sp["tx"] = JsonValue(tx.to_json_object());
+            JsonValue res = rpc_call("sendrawtransaction", sp);
+            std::string txid = res.as_object().at("tx_id").as_string();
+
+            for (auto& we : wallet_entries_) {
+                if (we.address == e->address || display_address_for_network(we) == from_net_addr) {
+                    we.pubkey_hex = new_pub_hex;
+                    we.privkey_hex = new_priv_hex;
+                    break;
+                }
+            }
+            save_all_wallets();
+            reload_wallet_combos();
+            refresh_all();
+            QMessageBox::information(this, "Leaf Refill Complete",
+                QString::fromStdString("QPL-Upgrade broadcast! 128 fresh WOTS+ leaves activated for Epoch " +
+                                       std::to_string(epoch + 1) + ".\n\nTxID:\n" + txid));
+        } catch (const std::exception& ex) {
+            QMessageBox::critical(this, "Leaf Refill Error", ex.what());
+        }
     }
 
     void show_tx_detail_dialog(int row) {
@@ -3355,7 +3520,19 @@ private:
                     spendable_lbl_->setText(format_qp_amount(cached_spendable_));
                     immature_lbl_->setText(format_qp_amount(cached_immature_));
                     nonce_lbl_->setText(QString::number(snap.active_nonce));
-                    update_leaf_gauge_label(leaf_gauge_lbl_, find_wallet_entry(active_addr), true);
+                    const GuiWalletEntry* active_e = find_wallet_entry(active_addr);
+                    update_leaf_gauge_label(leaf_gauge_lbl_, active_e, true);
+                    if (leaf_refill_anim_) {
+                        const size_t rem_l = active_e ? remaining_pq_leaves(active_e->pubkey_hex) : 128;
+                        if (rem_l <= 20 && leaf_refill_anim_->state() != QAbstractAnimation::Running) {
+                            leaf_refill_anim_->start();
+                        } else if (rem_l > 20 && leaf_refill_anim_->state() == QAbstractAnimation::Running) {
+                            leaf_refill_anim_->stop();
+                            if (auto* fx = qobject_cast<QGraphicsOpacityEffect*>(leaf_refill_btn_->graphicsEffect())) {
+                                fx->setOpacity(1.0);
+                            }
+                        }
+                    }
 
                     if (snap.txs_updated) {
                         if (cached_pickaxe_icon_.isNull()) {
