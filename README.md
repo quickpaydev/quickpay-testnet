@@ -11,9 +11,10 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
   - `QP-Hash256(x) = SHA3-256(SHA3-256(x))` using pure C++20 FIPS 202 `Keccak-f[1600]`.
   - Block commitments bind `coinbase_tx_id` (`Leaf 0`) and P2P `tx_id`s (`Leaves 1..n`) into Tag `04` (`merkle_root`) and `QP-Hash256(segment2_json)` into Tag `31`.
 - **Post-Quantum Signatures (`QP-PQ-SHA3`):**
-  - Stateful **WOTS+ (`w = 16`, `67` chains, `15` steps)** combined with a **7-level SHA3-256 Merkle tree** (`128` one-time leaves per `0x03`-prefixed 33-byte root public key; `4744`-hex-char signatures; script `76a91403` for standard spends, `515201` for `QPQR-R:` mutual settlement).
+  - Implemented in `src/crypto/crypto.cpp` as **`QuantumHashSignatureScheme`** (`quantum_signature_scheme()`, `"QP-PQ-SHA3"`): stateful **WOTS+ (`w = 16`, `67` chains, `15` steps)** combined with a **7-level SHA3-256 Merkle tree** (`128` one-time leaves per `0x03`-prefixed 33-byte root public key; `4744`-hex-char signatures; script `76a91403` for standard spends, `515201` for `QPQR-R:` mutual settlement).
+  - Active across all `0x03` wallet addresses (`quickpay_qt`, `quickpay_wallet`, `quickpay-mobile`), dispatched by `P2PTxQKH`, and strictly enforced on **Mainnet** (from Genesis `0`) and **Testnet** (`Protocol v4/v5+`, `height >= 10000`) via `is_full_pq_signed()`.
   - Non-nonce `NextUnusedLeaf` allocation synced against mempool + confirmed `used_pq_leaves`, atomic `.tmp` -> rename `.leaves.json` updates, and strict out-of-bounds rejection (`leaf_idx >= 128` throws `std::out_of_range`).
-  - Legacy `QP-Ed25519-SHA3` (`0x02`) remains verifiable for pre-v5 historical Testnet blocks and rejects trivial small-order encodings (`01 00..00`, `00..00`).
+  - **Legacy Compatibility Note:** `Ed25519SignatureScheme` (`"QP-Ed25519-SHA3"`, `0x02`, also returned by `default_signature_scheme()` for backwards v1/v2 API compatibility) and `PrototypeHashSignatureScheme` remain in `src/crypto/crypto.cpp` **strictly to verify historical pre-v5 Testnet blocks (`height < 10000`)** and reject trivial small-order encodings (`01 00..00`, `00..00`).
 - **Addresses (`QKH`):**
   - Derived via `Base58Check(version_byte || RIPEMD-160(d2) || d2[0..3])` where `d2 = BLAKE2s-256(BLAKE2s-256(pubkey_bytes))`.
   - Version bytes: `0x3a` on **Mainnet** (`Q...`), `0x78` on **Testnet / Regtest** (`q...`). Legacy `Qh...` checksum format is validated for historical Testnet genesis compatibility.
@@ -24,7 +25,7 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
   - Strict 8-decimal fixed-point arithmetic (`Decimal`, `1` base unit = `0.00000001`, `ROUND_HALF_UP`).
   - `100.00000000` initial block subsidy, halving every `1,111,111` blocks (~`222,222,200` supply cap), with minimum fee floor `100` base units per weight unit.
   - **Protocol v6 ASERT Q16 Clamped Re-Anchoring** with branch-local `anchor1_ts`, clamping cumulative time debt to `[-((max_nib - min_nib) * 4 * half_life), 0]` and resolving forks via 128-bit cumulative work (`Work128`).
-  - **Bounds & Guards:** Block weight limit `DEFAULT_MAX_BLOCK_WEIGHT = 100000`, `timestamp > MTP-11` (`height >= 11`) and `<= now + 300s`, `MAX_REORG_DEPTH = 100`, FIFO-evicted orphan pool (`256` global / `8` per parent), and `MAX_SIDECHAIN_BLOCKS = 512`.
+  - **Bounds, P2P & Mining Engine:** Block weight limit `DEFAULT_MAX_BLOCK_WEIGHT = 100000`, `timestamp > MTP-11` (`height >= 11`) and `<= now + 300s`, `MAX_REORG_DEPTH = 100`, FIFO-evicted orphan pool (`256` global / `8` per parent), `MAX_SIDECHAIN_BLOCKS = 512`, `GETBLKS` ancestor locator walkback + `PING`/`PONG` tip-hash tie-break sync for offline-mined forks, automatic seed reconnect, and `Sha3Midstate` (`Keccak-f[1600]` prefix caching) for CPU & CUDA PoW mining.
 
 ---
 
@@ -65,7 +66,7 @@ quickpay-chain/
 ├── include/quickpay/
 │   ├── chain/        # block.hpp, merkle.hpp, state.hpp, transaction.hpp
 │   ├── core/         # address.hpp, decimal.hpp, json_canonical.hpp, network.hpp, qr_code.hpp
-│   ├── crypto/       # crypto.hpp (Keccak-f[1600], Ed25519-QP, QP-PQ-SHA3, OS CSPRNG)
+│   ├── crypto/       # crypto.hpp (QP-PQ-SHA3 QuantumHashSignatureScheme, Keccak-f[1600], Sha3Midstate, legacy Ed25519-QP, OS CSPRNG)
 │   ├── miner/        # miner_engine.hpp
 │   ├── net/          # p2p_protocol.hpp, tcp_socket.hpp
 │   ├── node/         # mempool.hpp, mining_pool.hpp, node.hpp

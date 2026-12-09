@@ -45,7 +45,7 @@ where version byte $v = \texttt{0x3a}$ on Mainnet (prefix `Q...`) and $v = \text
 
 ### 2.3 Stateful WOTS+ Merkle Signatures (`QP-PQ-SHA3`)
 
-Each `QP-PQ-SHA3` keypair derives `128` one-time WOTS+ keys under a depth-7 binary Merkle tree (`TREE_DEPTH = 7`, `LEAF_COUNT = 128`, `WOTS_CHAINS = 67`, `WOTS_MAX_STEPS = 15`):
+Implemented in `src/crypto/crypto.cpp` (`QuantumHashSignatureScheme`, exposed via `quantum_signature_scheme()`) and actively dispatched by `P2PTxQKH` (`src/chain/transaction.cpp`) for all `0x03` accounts, each `QP-PQ-SHA3` keypair derives `128` one-time WOTS+ keys under a depth-7 binary Merkle tree (`TREE_DEPTH = 7`, `LEAF_COUNT = 128`, `WOTS_CHAINS = 67`, `WOTS_MAX_STEPS = 15`):
 
 1. **OTS Secret Seed:** For leaf $i \in [0, 127]$ and chain $c \in [0, 66]$:
    $$s_{i,c} = \text{SHA3-256}(\texttt{"QP-PQ-OTS"} \;\|\; \text{sk} \;\|\; \text{LE32}(i) \;\|\; \text{u8}(c))$$
@@ -59,7 +59,7 @@ Each `QP-PQ-SHA3` keypair derives `128` one-time WOTS+ keys under a depth-7 bina
 
 ### 2.4 Legacy Signature Scheme (`QP-Ed25519-SHA3`)
 
-Pre-v5 Testnet blocks (`height < 10000`) accept `QP-Ed25519-SHA3` (`0x02`-prefixed 33-byte public keys, `128`-hex-char signatures) using SHA3-512 challenge/scalar derivation. Trivial identity (`01 00..00`) and all-zero (`00..00`) public keys are explicitly rejected. Under Protocol v5+ (`Mainnet` height `0`, `Testnet` height `10000`), all new transactions must be full `QP-PQ-SHA3` signed (`is_full_pq_signed()`).
+Pre-v5 Testnet blocks (`height < 10000`) accept `QP-Ed25519-SHA3` (`0x02`-prefixed 33-byte public keys, `128`-hex-char signatures) using SHA3-512 challenge/scalar derivation. `Ed25519SignatureScheme` (and `default_signature_scheme()` retained for backwards v1/v2 API compatibility alongside `PrototypeHashSignatureScheme`) remain in `src/crypto/crypto.cpp` strictly so full nodes (`--verify-blocks`) and sync tests can validate historical pre-v5 Testnet chains. Trivial identity (`01 00..00`) and all-zero (`00..00`) public keys are explicitly rejected. Under Protocol v5+ (`Mainnet` height `0`, `Testnet` height `10000`), all new transactions, wallets, and `QPQR-R` payloads must be full `QP-PQ-SHA3` signed (`is_full_pq_signed()`).
 
 ---
 
@@ -134,7 +134,7 @@ Fork selection compares 128-bit cumulative chain work (`Work128 { hi, lo }`) sum
 - **Pre-PQ Fast Validation:** Context-free validation checks segment sizes, digest formatting, PoW target (`difficulty_prefix`), network minimum difficulty floor, and `p2p_tx_list_hash` *before* verifying expensive WOTS+ Merkle signatures.
 - **Bounded Reorg & Side-Chain State:** Reorganizations are capped at `MAX_REORG_DEPTH = 100` and consensus checkpoints; rejected blocks are not retained in `block_index_`. Non-active side-chain entries are FIFO-capped at `MAX_SIDECHAIN_BLOCKS = 512`, and unlinked orphans are capped at `8` per parent / `256` globally with FIFO bucket eviction.
 - **`QKPK` Packed Storage & Startup Integrity:** Blocks append into `blk*.qkpk` archives (`4B magic "QKPK" + 4B length + 4B SHA3-256 prefix`) and reload through `load_trusted_wire_block(wire, expected_hash)`, which enforces `expected_hash`, network version, `compute_block_hash()`, PoW floor/target, and `p2p_tx_list_hash` (`--verify-blocks` validates full historical signatures on startup).
-- **Parser & Endpoint Hardening:** `JsonValue::parse` enforces `MAX_JSON_DEPTH = 32` and strict UTF-16 surrogate-pair decoding (`\uD800..\uDBFF` + `\uDC00..\uDFFF`). Non-seed outbound P2P dials validate resolved `sockaddr` addresses (`require_public_ip`) against private/loopback ranges (`10/8`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `100.64/10`, ULA, IPv4-mapped IPv6). RPC server shutdown aborts stalled sockets cleanly (`abort_shared_handle`) and joins worker threads before teardown.
+- **Parser, Sync & Endpoint Hardening:** `JsonValue::parse` enforces `MAX_JSON_DEPTH = 32` and strict UTF-16 surrogate-pair decoding (`\uD800..\uDBFF` + `\uDC00..\uDFFF`). Non-seed outbound P2P dials validate resolved `sockaddr` addresses (`require_public_ip`) against private/loopback ranges (`10/8`, `127/8`, `169.254/16`, `172.16/12`, `192.168/16`, `100.64/10`, ULA, IPv4-mapped IPv6). Divergent offline-mined forks resolve cleanly via `GETBLKS` ancestor locator walkback, `PING`/`PONG` tip-hash tie-break sync, and automatic seed reconnect. RPC shutdown aborts stalled sockets cleanly (`abort_shared_handle`) and joins worker threads before teardown.
 
 ---
 
@@ -155,7 +155,7 @@ Fork selection compares 128-bit cumulative chain work (`Work128 { hi, lo }`) sum
 
 - **Desktop & CLI Wallets (`quickpay_qt`, `quickpay_wallet`):** Generate exclusively `0x03` `QP-PQ-SHA3` accounts, encrypt keys at rest using Qt-compatible v2 encryption (`QP-SHA3-512-100K`, `100,000` KDF rounds + stream cipher + MAC) with `0600` POSIX file permissions, and consume `QUICKPAY_RPC_TOKEN` / `QUICKPAY_WALLET_PASSPHRASE` environment variables.
 - **Mobile Wallet (`quickpay-mobile`):** Implements identical cryptography in pure-Dart 32-bit split-lane `Keccak-f[1600]`, runs key derivation and WOTS+ signing/counter-signing in background isolates (`Isolate.run`), synchronizes `used_pq_leaves`, and generates scannable Version 40 Alphanumeric `QPQR-R:B` barcodes.
-- **Mining Pool (`MiningPool`):** Supports Public and token-gated Private pools assigning bounded non-overlapping nonce leases (`MAX_ACTIVE_LEASES = 2048` per height) at share difficulty and propagating blocks immediately upon solution.
+- **Mining Engine & Pool (`miner_engine`, `cuda_miner_kernel.cu`, `MiningPool`):** CPU and CUDA miners cache the constant header `Keccak-f[1600]` prefix state (`Sha3Midstate` via `sha3_256_init_prefix` / `hash256_from_midstate`) to eliminate per-nonce buffer reallocation, support interruptible node mining on tip arrival, and pair with Public and token-gated Private pools assigning bounded non-overlapping nonce leases (`MAX_ACTIVE_LEASES = 2048` per height) at share difficulty.
 
 ---
 
