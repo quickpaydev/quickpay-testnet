@@ -439,6 +439,9 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         res["immature_balance"] = JsonValue(node_.immature_balance_of(addr).to_string());
         res["nonce"] = JsonValue(node_.nonce_of(addr));
         res["pending_nonce"] = JsonValue(node_.nonce_of(addr));
+        res["pq_epoch"] = JsonValue(node_.pq_epoch_of(addr));
+        std::string active_pk = node_.active_pq_pubkey_of(addr);
+        if (!active_pk.empty()) res["active_pq_pubkey"] = JsonValue(active_pk);
         return make_rpc_ok(id, JsonValue(std::move(res)));
     }
 
@@ -528,6 +531,9 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         res["immature_balance"] = JsonValue(node_.immature_balance_of(addr).to_string());
         res["nonce"] = JsonValue(node_.nonce_of(addr));
         res["pending_nonce"] = JsonValue(node_.nonce_of(addr));
+        res["pq_epoch"] = JsonValue(node_.pq_epoch_of(addr));
+        std::string active_pk = node_.active_pq_pubkey_of(addr);
+        if (!active_pk.empty()) res["active_pq_pubkey"] = JsonValue(active_pk);
         JsonArray used_leaves_arr;
         for (uint32_t l : node_.used_pq_leaves_for_address(addr)) {
             used_leaves_arr.emplace_back(static_cast<uint64_t>(l));

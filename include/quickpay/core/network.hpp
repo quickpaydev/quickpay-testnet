@@ -45,6 +45,7 @@ bool is_valid_network_version_tag(const std::string& tag);
 uint8_t address_prefix_byte_for_version(const std::string& tag);
 
 inline constexpr uint64_t PROTOCOL_V7_UNACTIVATED = std::numeric_limits<uint64_t>::max();
+inline constexpr uint64_t PROTOCOL_QPL_TESTNET_HEIGHT = 22450ULL;
 
 struct ProtocolUpgrade {
     uint32_t version = 1;

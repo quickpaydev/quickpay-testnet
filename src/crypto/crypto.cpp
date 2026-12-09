@@ -1019,6 +1019,78 @@ bool pq_verify_depth(const std::string& pubkey_hex,
 
 } // namespace
 
+Digest32 sha256(const uint8_t* data, size_t len) {
+    static const uint32_t K[64] = {
+        0x428a2f98U, 0x71374491U, 0xb5c0fbcfU, 0xe9b5dba5U, 0x3956c25bU, 0x59f111f1U, 0x923f82a4U, 0xab1c5ed5U,
+        0xd807aa98U, 0x12835b01U, 0x243185beU, 0x550c7dc3U, 0x72be5d74U, 0x80deb1feU, 0x9bdc06a7U, 0xc19bf174U,
+        0xe49b69c1U, 0xefbe4786U, 0x0fc19dc6U, 0x240ca1ccU, 0x2de92c6fU, 0x4a7484aaU, 0x5cb0a9dcU, 0x76f988daU,
+        0x983e5152U, 0xa831c66dU, 0xb00327c8U, 0xbf597fc7U, 0xc6e00bf3U, 0xd5a79147U, 0x06ca6351U, 0x14292967U,
+        0x27b70a85U, 0x2e1b2138U, 0x4d2c6dfcU, 0x53380d13U, 0x650a7354U, 0x766a0abbU, 0x81c2c92eU, 0x92722c85U,
+        0xa2bfe8a1U, 0xa81a664bU, 0xc24b8b70U, 0xc76c51a3U, 0xd192e819U, 0xd6990624U, 0xf40e3585U, 0x106aa070U,
+        0x19a4c116U, 0x1e376c08U, 0x2748774cU, 0x34b0bcb5U, 0x391c0cb3U, 0x4ed8aa4aU, 0x5b9cca4fU, 0x682e6ff3U,
+        0x748f82eeU, 0x78a5636fU, 0x84c87814U, 0x8cc70208U, 0x90befffaU, 0xa4506cebU, 0xbef9a3f7U, 0xc67178f2U
+    };
+    auto rotr32 = [](uint32_t x, unsigned n) -> uint32_t {
+        return (n == 0) ? x : ((x >> n) | (x << (32 - n)));
+    };
+    uint32_t state[8] = {
+        0x6a09e667U, 0xbb67ae85U, 0x3c6ef372U, 0xa54ff53aU,
+        0x510e527fU, 0x9b05688cU, 0x1f83d9abU, 0x5be0cd19U
+    };
+    std::vector<uint8_t> msg(data, data + len);
+    uint64_t bit_len = static_cast<uint64_t>(len) * 8ULL;
+    msg.push_back(0x80U);
+    while ((msg.size() % 64U) != 56U) msg.push_back(0x00U);
+    for (int i = 7; i >= 0; --i) {
+        msg.push_back(static_cast<uint8_t>((bit_len >> (i * 8)) & 0xFFU));
+    }
+    for (size_t off = 0; off < msg.size(); off += 64U) {
+        uint32_t w[64];
+        for (int i = 0; i < 16; ++i) {
+            size_t j = off + static_cast<size_t>(i) * 4U;
+            w[i] = (static_cast<uint32_t>(msg[j]) << 24) |
+                   (static_cast<uint32_t>(msg[j + 1]) << 16) |
+                   (static_cast<uint32_t>(msg[j + 2]) << 8) |
+                   static_cast<uint32_t>(msg[j + 3]);
+        }
+        for (int i = 16; i < 64; ++i) {
+            uint32_t s0 = rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+            uint32_t s1 = rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        }
+        uint32_t a = state[0], b = state[1], c = state[2], d = state[3];
+        uint32_t e = state[4], f = state[5], g = state[6], h = state[7];
+        for (int i = 0; i < 64; ++i) {
+            uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+            uint32_t ch = (e & f) ^ ((~e) & g);
+            uint32_t temp1 = h + S1 + ch + K[i] + w[i];
+            uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t temp2 = S0 + maj;
+            h = g; g = f; f = e; e = d + temp1;
+            d = c; c = b; b = a; a = temp1 + temp2;
+        }
+        state[0] += a; state[1] += b; state[2] += c; state[3] += d;
+        state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+    }
+    Digest32 out{};
+    for (int i = 0; i < 8; ++i) {
+        out[static_cast<size_t>(i) * 4] = static_cast<uint8_t>((state[i] >> 24) & 0xFFU);
+        out[static_cast<size_t>(i) * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xFFU);
+        out[static_cast<size_t>(i) * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xFFU);
+        out[static_cast<size_t>(i) * 4 + 3] = static_cast<uint8_t>(state[i] & 0xFFU);
+    }
+    return out;
+}
+
+Digest32 sha256(const std::vector<uint8_t>& data) {
+    return sha256(data.data(), data.size());
+}
+
+Digest32 sha256(const std::string& utf8) {
+    return sha256(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size());
+}
+
 std::vector<uint8_t> derive_pq_public_key(const std::vector<uint8_t>& private_key) {
     if (private_key.size() != 32) {
         throw std::invalid_argument("QuickPay PQ private key must be 32 bytes");
@@ -1030,33 +1102,8 @@ std::vector<uint8_t> derive_pq_public_key(const std::vector<uint8_t>& private_ke
     return out;
 }
 
-std::vector<uint8_t> derive_pq_expanded_public_key(const std::vector<uint8_t>& private_key) {
-    if (private_key.size() != 32) {
-        throw std::invalid_argument("QuickPay PQ private key must be 32 bytes");
-    }
-    std::vector<Digest32> tree = pq_build_merkle_tree_n(private_key, QuantumExpandedSignatureScheme::LEAF_COUNT);
-    std::vector<uint8_t> out(33);
-    out[0] = 0x04;
-    std::memcpy(out.data() + 1, tree[1].data(), 32);
-    return out;
-}
-
 bool is_pq_pubkey_hex(const std::string& pubkey_hex) {
     return pubkey_hex.size() == 66 && pubkey_hex[0] == '0' && pubkey_hex[1] == '3' && is_valid_hex(pubkey_hex);
-}
-
-bool is_pq_expanded_pubkey_hex(const std::string& pubkey_hex) {
-    return pubkey_hex.size() == 66 && pubkey_hex[0] == '0' && pubkey_hex[1] == '4' && is_valid_hex(pubkey_hex);
-}
-
-bool is_any_pq_pubkey_hex(const std::string& pubkey_hex) {
-    return is_pq_pubkey_hex(pubkey_hex) || is_pq_expanded_pubkey_hex(pubkey_hex);
-}
-
-size_t pq_leaf_capacity_for_pubkey(const std::string& pubkey_hex) {
-    if (is_pq_expanded_pubkey_hex(pubkey_hex)) return QuantumExpandedSignatureScheme::LEAF_COUNT;
-    if (is_pq_pubkey_hex(pubkey_hex)) return QuantumHashSignatureScheme::LEAF_COUNT;
-    return 0;
 }
 
 std::optional<uint32_t> extract_pq_leaf_index(const std::string& sig_hex) {
@@ -1070,25 +1117,6 @@ std::optional<uint32_t> extract_pq_leaf_index(const std::string& sig_hex) {
         if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) {
             return std::nullopt;
         }
-        return leaf;
-    } catch (...) {
-        return std::nullopt;
-    }
-}
-
-std::optional<uint32_t> extract_pq_leaf_index_for_pubkey(const std::string& pubkey_hex,
-                                                         const std::string& sig_hex) {
-    const size_t cap = pq_leaf_capacity_for_pubkey(pubkey_hex);
-    if (cap == 0) return std::nullopt;
-    const size_t need_len = is_pq_expanded_pubkey_hex(pubkey_hex)
-        ? QuantumExpandedSignatureScheme::SIG_HEX_LEN
-        : QuantumHashSignatureScheme::SIG_HEX_LEN;
-    if (sig_hex.size() < need_len) return std::nullopt;
-    try {
-        std::vector<uint8_t> raw = hex_to_bytes(sig_hex.substr(0, 8));
-        if (raw.size() != 4) return std::nullopt;
-        uint32_t leaf = pq_read_le32(raw.data());
-        if (leaf >= cap) return std::nullopt;
         return leaf;
     } catch (...) {
         return std::nullopt;
@@ -1114,25 +1142,6 @@ bool QuantumHashSignatureScheme::verify(const std::string& pubkey_hex,
     return is_pq_pubkey_hex(pubkey_hex) && pq_verify_depth(pubkey_hex, message, sig_hex, 0x03, TREE_DEPTH);
 }
 
-std::string QuantumExpandedSignatureScheme::sign(const std::vector<uint8_t>& private_key,
-                                                 const std::vector<uint8_t>& message) const {
-    Digest32 h = sha3_256(message);
-    uint32_t leaf_idx = pq_read_le32(h.data()) % static_cast<uint32_t>(LEAF_COUNT);
-    return sign_with_leaf(private_key, message, leaf_idx);
-}
-
-std::string QuantumExpandedSignatureScheme::sign_with_leaf(const std::vector<uint8_t>& private_key,
-                                                           const std::vector<uint8_t>& message,
-                                                           uint32_t leaf_idx) const {
-    return pq_sign_with_leaf_depth(private_key, message, leaf_idx, TREE_DEPTH);
-}
-
-bool QuantumExpandedSignatureScheme::verify(const std::string& pubkey_hex,
-                                            const std::vector<uint8_t>& message,
-                                            const std::string& sig_hex) const {
-    return is_pq_expanded_pubkey_hex(pubkey_hex) && pq_verify_depth(pubkey_hex, message, sig_hex, 0x04, TREE_DEPTH);
-}
-
 const ISignatureScheme& default_signature_scheme() {
     static const Ed25519SignatureScheme instance;
     return instance;
@@ -1140,11 +1149,6 @@ const ISignatureScheme& default_signature_scheme() {
 
 const QuantumHashSignatureScheme& quantum_signature_scheme() {
     static const QuantumHashSignatureScheme instance;
-    return instance;
-}
-
-const QuantumExpandedSignatureScheme& quantum_expanded_signature_scheme() {
-    static const QuantumExpandedSignatureScheme instance;
     return instance;
 }
 

@@ -170,6 +170,65 @@ bool QuickPayChain::is_v7_active_at(uint64_t height) const {
     return height >= v7_activation_height_ || is_protocol_active(network_version_, height, 7);
 }
 
+bool QuickPayChain::is_qpl_active_at(uint64_t height) const {
+    return height >= qpl_activation_height_ || is_protocol_active(network_version_, height, 8);
+}
+
+uint64_t QuickPayChain::pq_epoch(const std::string& qkh_addr) const {
+    auto it = pq_epochs_.find(qkh_addr);
+    return (it == pq_epochs_.end()) ? 0ULL : it->second;
+}
+
+std::string QuickPayChain::active_pq_pubkey(const std::string& qkh_addr) const {
+    auto it = active_pq_pubkeys_.find(qkh_addr);
+    return (it == active_pq_pubkeys_.end()) ? std::string() : it->second;
+}
+
+bool QuickPayChain::is_qpl_ref_txid_used(const std::string& ref_txid) const {
+    return used_qpl_ref_txids_.find(ref_txid) != used_qpl_ref_txids_.end();
+}
+
+bool QuickPayChain::is_valid_qpl_ref_txid_for_addr(const std::string& ref_txid, const std::string& qkh_addr) const {
+    if (is_qpl_ref_txid_used(ref_txid)) return false;
+    auto it = tx_parties_.find(ref_txid);
+    if (it == tx_parties_.end()) return false;
+    return it->second.first == qkh_addr || it->second.second == qkh_addr;
+}
+
+bool QuickPayChain::is_pq_pubkey_retired_or_active(const std::string& pubkey_hex) const {
+    if (retired_pq_pubkeys_.find(pubkey_hex) != retired_pq_pubkeys_.end()) return true;
+    for (const auto& kv : active_pq_pubkeys_) {
+        if (kv.second == pubkey_hex) return true;
+    }
+    return false;
+}
+
+QuickPayChain::ChainExecState QuickPayChain::snapshot_exec_state() const {
+    ChainExecState st;
+    st.balances = balances_;
+    st.nonces = nonces_;
+    st.immature_rewards = immature_rewards_;
+    st.used_pq_leaves = used_pq_leaves_;
+    st.pq_epochs = pq_epochs_;
+    st.active_pq_pubkeys = active_pq_pubkeys_;
+    st.retired_pq_pubkeys = retired_pq_pubkeys_;
+    st.used_qpl_ref_txids = used_qpl_ref_txids_;
+    st.tx_parties = tx_parties_;
+    return st;
+}
+
+void QuickPayChain::apply_exec_state(ChainExecState&& st) {
+    balances_ = std::move(st.balances);
+    nonces_ = std::move(st.nonces);
+    immature_rewards_ = std::move(st.immature_rewards);
+    used_pq_leaves_ = std::move(st.used_pq_leaves);
+    pq_epochs_ = std::move(st.pq_epochs);
+    active_pq_pubkeys_ = std::move(st.active_pq_pubkeys);
+    retired_pq_pubkeys_ = std::move(st.retired_pq_pubkeys);
+    used_qpl_ref_txids_ = std::move(st.used_qpl_ref_txids);
+    tx_parties_ = std::move(st.tx_parties);
+}
+
 ProtocolUpgrade QuickPayChain::active_protocol_upgrade() const {
     uint64_t h = blocks_.empty() ? 0 : blocks_.back().header.index;
     return active_protocol_at(network_version_, h);
@@ -208,24 +267,24 @@ void QuickPayChain::record_sidechain_block(const std::string& block_hash) {
 
 void QuickPayChain::record_block_pq_leaves(const Block& block) {
     auto set_leaf = [&](const std::string& addr, uint32_t leaf) {
-        if (leaf >= QuantumExpandedSignatureScheme::LEAF_COUNT) return;
+        if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) return;
         auto& bits = used_pq_leaves_[addr];
         bits[leaf >> 6] |= (1ULL << (leaf & 63U));
     };
     for (const auto& tx : block.p2p_txs) {
-        if (is_any_pq_pubkey_hex(tx.pubkey)) {
-            if (auto leaf = extract_pq_leaf_index_for_pubkey(tx.pubkey, tx.sig)) {
+        if (is_pq_pubkey_hex(tx.pubkey)) {
+            if (auto leaf = extract_pq_leaf_index(tx.sig)) {
                 set_leaf(tx.from, *leaf);
             }
         }
         if (tx.is_qr_mutual()) {
-            const size_t a_sig_len = is_pq_expanded_pubkey_hex(tx.pubkey)
-                ? QuantumExpandedSignatureScheme::SIG_HEX_LEN
-                : (is_pq_pubkey_hex(tx.pubkey) ? QuantumHashSignatureScheme::SIG_HEX_LEN : 128);
+            const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
+                ? QuantumHashSignatureScheme::SIG_HEX_LEN
+                : 128;
             if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
                 std::string b_pub = tx.sig.substr(a_sig_len, 66);
-                if (is_any_pq_pubkey_hex(b_pub)) {
-                    if (auto b_leaf = extract_pq_leaf_index_for_pubkey(b_pub, tx.sig.substr(a_sig_len + 66))) {
+                if (is_pq_pubkey_hex(b_pub)) {
+                    if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
                         set_leaf(tx.to, *b_leaf);
                     }
                 }
@@ -235,7 +294,7 @@ void QuickPayChain::record_block_pq_leaves(const Block& block) {
 }
 
 bool QuickPayChain::is_pq_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const {
-    if (leaf_idx >= QuantumExpandedSignatureScheme::LEAF_COUNT) return false;
+    if (leaf_idx >= QuantumHashSignatureScheme::LEAF_COUNT) return false;
     auto it = used_pq_leaves_.find(qkh_addr);
     if (it == used_pq_leaves_.end()) return false;
     return (it->second[leaf_idx >> 6] & (1ULL << (leaf_idx & 63U))) != 0ULL;
@@ -245,7 +304,7 @@ std::vector<uint32_t> QuickPayChain::pq_leaves_used_on_chain(const std::string& 
     std::vector<uint32_t> out;
     auto it = used_pq_leaves_.find(qkh_addr);
     if (it == used_pq_leaves_.end()) return out;
-    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumExpandedSignatureScheme::LEAF_COUNT); ++i) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
         if ((it->second[i >> 6] & (1ULL << (i & 63U))) != 0ULL) {
             out.push_back(i);
         }
@@ -412,11 +471,9 @@ ValidationResult QuickPayChain::validate_wire_block(const std::string& wire_byte
         if (block.header.index != blocks_.back().header.index + 1) {
             return ValidationResult::fail(6, "Block index is not sequential");
         }
-        auto trial_bal = balances_;
-        auto trial_nonces = nonces_;
-        auto trial_imm = immature_rewards_;
+        ChainExecState trial = snapshot_exec_state();
         std::string err;
-        if (!apply_block_to_state(block, net_params_.coinbase_maturity, trial_bal, trial_nonces, trial_imm, err)) {
+        if (!apply_block_to_state(block, network_version_, net_params_.coinbase_maturity, qpl_activation_height_, trial, err)) {
             return ValidationResult::fail(6, err);
         }
     }
@@ -456,8 +513,22 @@ ValidationResult QuickPayChain::validate_context_free(
         return ValidationResult::fail(3, "Coinbase amount exceeds scheduled block reward (Tag 12)");
     }
     for (const auto& tx : block.p2p_txs) {
-        if (!is_valid_qkh_address_for_network(tx.from, network_version_) ||
-            !is_valid_qkh_address_for_network(tx.to, network_version_)) {
+        if (!is_valid_qkh_address_for_network(tx.from, network_version_)) {
+            return ValidationResult::fail(3, "Invalid sender QKH address in P2P tx");
+        }
+        if (tx.is_qpl_upgrade()) {
+            if (!is_qpl_active_at(block.header.index)) {
+                return ValidationResult::fail(5, "QPL-Upgrade protocol is not active at this height");
+            }
+            QplUpgradePayload qpl;
+            std::string qerr;
+            if (!P2PTxQKH::parse_and_verify_qpl_upgrade(tx.to, network_version_, tx.from, tx.pubkey, qpl, qerr)) {
+                return ValidationResult::fail(3, "Invalid QPL-Upgrade payload: " + qerr);
+            }
+            if (tx.amount.raw() != P2PTxQKH::QPL_UPGRADE_COST_RAW) {
+                return ValidationResult::fail(3, "QPL-Upgrade amount must equal 256.00000000 QP");
+            }
+        } else if (!is_valid_qkh_address_for_network(tx.to, network_version_)) {
             return ValidationResult::fail(3, "Invalid QKH address in P2P tx");
         }
         if (!tx.amount.is_positive()) {
@@ -531,9 +602,6 @@ ValidationResult QuickPayChain::validate_context_free(
                 : "Legacy non-quantum transactions and QPQR1 payloads rejected after height 10000");
         }
         const bool v7_active = is_v7_active_at(block.header.index);
-        if (!v7_active && is_pq_expanded_pubkey_hex(tx.pubkey)) {
-            return ValidationResult::fail(5, "Expanded 1024-leaf WOTS+ (0x04) requires Protocol v7 activation");
-        }
         if (!tx.verify_signature_for_network(network_version_, v7_active, scheme_)) {
             return ValidationResult::fail(5, "P2P transaction signature verification failed");
         }
@@ -541,8 +609,9 @@ ValidationResult QuickPayChain::validate_context_free(
             return ValidationResult::fail(5, "P2P transaction script must be valid hex");
         }
         try {
-            if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, network_version_)) {
-                return ValidationResult::fail(5, "P2P transaction pubkey does not match 'from' QKH address");
+            std::vector<uint8_t> pk_bytes = hex_to_bytes(tx.pubkey);
+            if (pk_bytes.size() != 32 && pk_bytes.size() != 33 && pk_bytes.size() != 65) {
+                return ValidationResult::fail(5, "Invalid pubkey byte length in P2P transaction");
             }
         } catch (...) {
             return ValidationResult::fail(5, "Invalid hex pubkey in P2P transaction");
@@ -571,44 +640,161 @@ ValidationResult QuickPayChain::validate_context_free(
 }
 
 bool QuickPayChain::apply_block_to_state(const Block& block,
+                                         const std::string& network_version,
                                          uint64_t coinbase_maturity,
-                                         std::map<std::string, Decimal>& balances,
-                                         std::map<std::string, uint64_t>& nonces,
-                                         std::vector<ImmatureReward>& immature_rewards,
+                                         uint64_t qpl_activation_height,
+                                         ChainExecState& st,
                                          std::string& err) {
     try {
-        for (auto it = immature_rewards.begin(); it != immature_rewards.end();) {
+        for (auto it = st.immature_rewards.begin(); it != st.immature_rewards.end();) {
             if (block.header.index >= it->unlock_height) {
-                balances[it->miner] += it->amount;
-                it = immature_rewards.erase(it);
+                st.balances[it->miner] += it->amount;
+                it = st.immature_rewards.erase(it);
             } else {
                 ++it;
             }
         }
 
+        auto count_used_leaves = [&](const std::string& addr) -> size_t {
+            auto it = st.used_pq_leaves.find(addr);
+            if (it == st.used_pq_leaves.end()) return 0;
+            size_t cnt = 0;
+            for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+                if ((it->second[i >> 6] & (1ULL << (i & 63U))) != 0ULL) ++cnt;
+            }
+            return cnt;
+        };
+        auto mark_leaf = [&](const std::string& addr, uint32_t leaf) {
+            if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) return;
+            auto& bits = st.used_pq_leaves[addr];
+            bits[leaf >> 6] |= (1ULL << (leaf & 63U));
+        };
+
         Decimal total_fees;
+        Decimal immediate_qpl_miner_credit;
         for (const auto& tx : block.p2p_txs) {
-            uint64_t expected_nonce = nonces[tx.from];
+            auto ap_it = st.active_pq_pubkeys.find(tx.from);
+            if (ap_it != st.active_pq_pubkeys.end()) {
+                if (tx.pubkey != ap_it->second) {
+                    err = "Transaction pubkey does not match active upgraded WOTS+ epoch key for " + tx.from;
+                    return false;
+                }
+            } else {
+                if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, network_version)) {
+                    err = "P2P transaction pubkey does not match 'from' QKH address";
+                    return false;
+                }
+            }
+
+            uint64_t expected_nonce = st.nonces[tx.from];
             if (tx.nonce != expected_nonce) {
                 err = "Invalid sender account nonce";
                 return false;
             }
             Decimal total_debit = tx.amount + tx.fee;
-            if (balances[tx.from] < total_debit) {
+            if (st.balances[tx.from] < total_debit) {
                 err = "Insufficient spendable balance (or coinbase immature)";
                 return false;
             }
-            balances[tx.from] -= total_debit;
-            balances[tx.to] += tx.amount;
-            nonces[tx.from] = expected_nonce + 1;
+
+            if (tx.is_qpl_upgrade()) {
+                if (block.header.index < qpl_activation_height && !is_protocol_active(network_version, block.header.index, 8)) {
+                    err = "QPL-Upgrade protocol is not active at this height";
+                    return false;
+                }
+                if (tx.amount.raw() != P2PTxQKH::QPL_UPGRADE_COST_RAW) {
+                    err = "QPL-Upgrade amount must equal 256.00000000 QP";
+                    return false;
+                }
+                QplUpgradePayload qpl;
+                if (!P2PTxQKH::parse_and_verify_qpl_upgrade(tx.to, network_version, tx.from, tx.pubkey, qpl, err)) {
+                    return false;
+                }
+                if (qpl.epoch != st.pq_epochs[tx.from]) {
+                    err = "QPL-Upgrade epoch mismatch";
+                    return false;
+                }
+                if (count_used_leaves(tx.from) < P2PTxQKH::QPL_MIN_USED_LEAVES) {
+                    err = "QPL-Upgrade requires at least 10% (13/128) leaves consumed before upgrading";
+                    return false;
+                }
+                if (st.used_qpl_ref_txids.find(qpl.ref_txid) != st.used_qpl_ref_txids.end()) {
+                    err = "QPL-Upgrade reference txid already used";
+                    return false;
+                }
+                auto rit = st.tx_parties.find(qpl.ref_txid);
+                if (rit == st.tx_parties.end() ||
+                    (rit->second.first != tx.from && rit->second.second != tx.from)) {
+                    err = "QPL-Upgrade reference txid is not a confirmed transaction for this address";
+                    return false;
+                }
+                bool pk_in_use = (st.retired_pq_pubkeys.find(qpl.new_pubkey_hex) != st.retired_pq_pubkeys.end());
+                if (!pk_in_use) {
+                    for (const auto& kv : st.active_pq_pubkeys) {
+                        if (kv.second == qpl.new_pubkey_hex) {
+                            pk_in_use = true;
+                            break;
+                        }
+                    }
+                }
+                if (pk_in_use) {
+                    err = "QPL-Upgrade new_pubkey already used or retired";
+                    return false;
+                }
+
+                st.balances[tx.from] -= total_debit;
+                immediate_qpl_miner_credit += tx.amount;
+                st.nonces[tx.from] = expected_nonce + 1;
+                total_fees += tx.fee;
+
+                st.retired_pq_pubkeys.insert(tx.pubkey);
+                st.active_pq_pubkeys[tx.from] = qpl.new_pubkey_hex;
+                st.pq_epochs[tx.from] = qpl.epoch + 1;
+                st.used_qpl_ref_txids.insert(qpl.ref_txid);
+                // Burn all remaining unused leaves of the old Merkle root; fresh epoch starts at 128/128
+                st.used_pq_leaves.erase(tx.from);
+                continue;
+            }
+
+            st.balances[tx.from] -= total_debit;
+            st.balances[tx.to] += tx.amount;
+            st.nonces[tx.from] = expected_nonce + 1;
             total_fees += tx.fee;
+
+            if (is_pq_pubkey_hex(tx.pubkey)) {
+                if (auto leaf = extract_pq_leaf_index(tx.sig)) {
+                    mark_leaf(tx.from, *leaf);
+                }
+            }
+            if (tx.is_qr_mutual()) {
+                const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
+                    ? QuantumHashSignatureScheme::SIG_HEX_LEN
+                    : 128;
+                if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
+                    std::string b_pub = tx.sig.substr(a_sig_len, 66);
+                    if (is_pq_pubkey_hex(b_pub)) {
+                        if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
+                            mark_leaf(tx.to, *b_leaf);
+                        }
+                    }
+                }
+            }
+            st.tx_parties[tx.tx_id()] = {tx.from, tx.to};
+        }
+
+        // 256 QP QPL-Upgrade credit to miner is immediate spendable credit
+        if (immediate_qpl_miner_credit.is_positive()) {
+            st.balances[block.header.miner] += immediate_qpl_miner_credit;
+        }
+        if (block.header.coinbase_amount.is_positive()) {
+            st.tx_parties[block.header.block_hash] = {block.header.miner, block.header.miner};
         }
 
         Decimal total_reward = block.header.coinbase_amount + total_fees;
         if (coinbase_maturity == 0) {
-            balances[block.header.miner] += total_reward;
+            st.balances[block.header.miner] += total_reward;
         } else {
-            immature_rewards.push_back({
+            st.immature_rewards.push_back({
                 block.header.index + coinbase_maturity,
                 block.header.miner,
                 total_reward
@@ -623,12 +809,10 @@ bool QuickPayChain::apply_block_to_state(const Block& block,
 
 void QuickPayChain::rebuild_tx_height_index() {
     tx_height_index_.clear();
-    used_pq_leaves_.clear();
     for (size_t i = 0; i < blocks_.size(); ++i) {
         for (const auto& tx : blocks_[i].p2p_txs) {
             tx_height_index_[tx.tx_id()] = blocks_[i].header.index;
         }
-        record_block_pq_leaves(blocks_[i]);
     }
 }
 
@@ -723,8 +907,9 @@ ValidationResult QuickPayChain::load_trusted_wire_block(const std::string& wire_
         return ValidationResult::fail(6, "Block hash does not match consensus checkpoint at height " + std::to_string(block.header.index));
     }
 
+    ChainExecState load_trial = snapshot_exec_state();
     std::string err;
-    if (!apply_block_to_state(block, net_params_.coinbase_maturity, balances_, nonces_, immature_rewards_, err)) {
+    if (!apply_block_to_state(block, network_version_, net_params_.coinbase_maturity, qpl_activation_height_, load_trial, err)) {
         return ValidationResult::fail(6, err);
     }
     Work128 prev_work = blocks_.empty() ? Work128::from_u64(0ULL) : block_index_.at(blocks_.back().header.block_hash).cumulative_work;
@@ -732,7 +917,7 @@ ValidationResult QuickPayChain::load_trusted_wire_block(const std::string& wire_
     block_index_[block.header.block_hash] = {
         block, new_work, compute_asert_diff_sec(block), compute_anchor1_ts(block)};
     blocks_.push_back(block);
-    record_block_pq_leaves(block);
+    apply_exec_state(std::move(load_trial));
     for (const auto& tx : block.p2p_txs) {
         tx_height_index_[tx.tx_id()] = block.header.index;
     }
@@ -780,20 +965,15 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
         if (block.header.difficulty_prefix != net_params_.default_diff) {
             return ValidationResult::fail(6, "Genesis block difficulty_prefix does not match network target");
         }
-        auto trial_bal = balances_;
-        auto trial_nonces = nonces_;
-        auto trial_imm = immature_rewards_;
+        ChainExecState gen_trial = snapshot_exec_state();
         std::string err;
-        if (!apply_block_to_state(block, net_params_.coinbase_maturity, trial_bal, trial_nonces, trial_imm, err)) {
+        if (!apply_block_to_state(block, network_version_, net_params_.coinbase_maturity, qpl_activation_height_, gen_trial, err)) {
             return ValidationResult::fail(6, err);
         }
         Work128 work = block_work(block);
         block_index_[block.header.block_hash] = {block, work, 0, 0};
         blocks_.push_back(block);
-        balances_ = std::move(trial_bal);
-        nonces_ = std::move(trial_nonces);
-        immature_rewards_ = std::move(trial_imm);
-        record_block_pq_leaves(block);
+        apply_exec_state(std::move(gen_trial));
         for (const auto& tx : block.p2p_txs) tx_height_index_[tx.tx_id()] = 0;
 
         ValidationResult res = ValidationResult::ok(false, {}, block.p2p_txs);
@@ -859,20 +1039,15 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
     Work128 new_work = parent.cumulative_work + block_work(block);
 
     if (!blocks_.empty() && block.header.prev_block_hash == blocks_.back().header.block_hash) {
-        auto trial_bal = balances_;
-        auto trial_nonces = nonces_;
-        auto trial_imm = immature_rewards_;
+        ChainExecState tip_trial = snapshot_exec_state();
         std::string err;
-        if (!apply_block_to_state(block, net_params_.coinbase_maturity, trial_bal, trial_nonces, trial_imm, err)) {
+        if (!apply_block_to_state(block, network_version_, net_params_.coinbase_maturity, qpl_activation_height_, tip_trial, err)) {
             return ValidationResult::fail(6, err);
         }
         block_index_[block.header.block_hash] = {
             block, new_work, compute_asert_diff_sec(block), compute_anchor1_ts(block)};
         blocks_.push_back(block);
-        balances_ = std::move(trial_bal);
-        nonces_ = std::move(trial_nonces);
-        immature_rewards_ = std::move(trial_imm);
-        record_block_pq_leaves(block);
+        apply_exec_state(std::move(tip_trial));
         for (const auto& tx : block.p2p_txs) tx_height_index_[tx.tx_id()] = block.header.index;
 
         ValidationResult res = ValidationResult::ok(false, {}, block.p2p_txs);
@@ -922,12 +1097,10 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
         }
     }
 
-    std::map<std::string, Decimal> trial_bal;
-    std::map<std::string, uint64_t> trial_nonces;
-    std::vector<ImmatureReward> trial_imm;
+    ChainExecState reorg_trial;
     for (const auto& b : candidate_chain) {
         std::string err;
-        if (!apply_block_to_state(b, net_params_.coinbase_maturity, trial_bal, trial_nonces, trial_imm, err)) {
+        if (!apply_block_to_state(b, network_version_, net_params_.coinbase_maturity, qpl_activation_height_, reorg_trial, err)) {
             return ValidationResult::fail(6, "Reorg branch state invalid: " + err);
         }
     }
@@ -946,9 +1119,7 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
     }
 
     blocks_ = std::move(candidate_chain);
-    balances_ = std::move(trial_bal);
-    nonces_ = std::move(trial_nonces);
-    immature_rewards_ = std::move(trial_imm);
+    apply_exec_state(std::move(reorg_trial));
     rebuild_tx_height_index();
 
     ValidationResult res = ValidationResult::ok(true, std::move(disc_txs), std::move(conn_txs));

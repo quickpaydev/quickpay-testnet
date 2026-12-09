@@ -72,7 +72,7 @@ private:
     std::unordered_map<std::string, Entry> txs_by_id_;
 
     std::unordered_map<std::string, std::map<uint64_t, std::string>> by_sender_nonce_;
-    std::unordered_map<std::string, std::array<uint64_t, 16>> pending_pq_leaves_;
+    std::unordered_map<std::string, std::array<uint64_t, 2>> pending_pq_leaves_;
 
     void evict_lowest_fee_rate();
     Decimal pending_spend_for_sender_unlocked(const std::string& sender) const;

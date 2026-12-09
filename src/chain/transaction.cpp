@@ -2,6 +2,8 @@
 #include "quickpay/core/address.hpp"
 #include "quickpay/core/network.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <map>
 #include <stdexcept>
@@ -389,9 +391,7 @@ std::vector<uint8_t> recipient_acceptance_bytes(const std::string& a_tx_id,
 }
 
 size_t pq_sig_hex_len_for_pubkey(const std::string& pubkey_hex) {
-    if (is_pq_expanded_pubkey_hex(pubkey_hex)) return QuantumExpandedSignatureScheme::SIG_HEX_LEN;
-    if (is_pq_pubkey_hex(pubkey_hex)) return QuantumHashSignatureScheme::SIG_HEX_LEN;
-    return 0;
+    return is_pq_pubkey_hex(pubkey_hex) ? QuantumHashSignatureScheme::SIG_HEX_LEN : 0;
 }
 
 std::string sign_by_pubkey(const std::string& pubkey_hex,
@@ -399,11 +399,6 @@ std::string sign_by_pubkey(const std::string& pubkey_hex,
                            const std::vector<uint8_t>& msg,
                            const ISignatureScheme& scheme,
                            int64_t leaf_idx) {
-    if (is_pq_expanded_pubkey_hex(pubkey_hex)) {
-        return (leaf_idx >= 0)
-            ? quantum_expanded_signature_scheme().sign_with_leaf(priv, msg, static_cast<uint32_t>(leaf_idx))
-            : quantum_expanded_signature_scheme().sign(priv, msg);
-    }
     if (is_pq_pubkey_hex(pubkey_hex)) {
         return (leaf_idx >= 0)
             ? quantum_signature_scheme().sign_with_leaf(priv, msg, static_cast<uint32_t>(leaf_idx))
@@ -416,9 +411,6 @@ bool verify_by_pubkey(const std::string& pubkey_hex,
                       const std::vector<uint8_t>& msg,
                       const std::string& sig_hex,
                       const ISignatureScheme& scheme) {
-    if (is_pq_expanded_pubkey_hex(pubkey_hex)) {
-        return quantum_expanded_signature_scheme().verify(pubkey_hex, msg, sig_hex);
-    }
     if (is_pq_pubkey_hex(pubkey_hex)) {
         return quantum_signature_scheme().verify(pubkey_hex, msg, sig_hex);
     }
@@ -430,7 +422,7 @@ bool verify_by_pubkey(const std::string& pubkey_hex,
 void P2PTxQKH::sign(const std::vector<uint8_t>& private_key,
                     const ISignatureScheme& scheme,
                     int64_t sender_leaf_idx) {
-    const int64_t leaf = is_any_pq_pubkey_hex(pubkey)
+    const int64_t leaf = is_pq_pubkey_hex(pubkey)
         ? ((sender_leaf_idx >= 0) ? sender_leaf_idx : static_cast<int64_t>(nonce))
         : -1;
     sig = sign_by_pubkey(pubkey, private_key, signing_payload_bytes(), scheme, leaf);
@@ -444,7 +436,7 @@ void P2PTxQKH::sign_for_network(const std::vector<uint8_t>& private_key,
         throw std::invalid_argument("Invalid network version tag for transaction signing");
     }
     std::vector<uint8_t> payload = signing_payload_bytes(network_version);
-    const int64_t leaf = is_any_pq_pubkey_hex(pubkey)
+    const int64_t leaf = is_pq_pubkey_hex(pubkey)
         ? ((sender_leaf_idx >= 0) ? sender_leaf_idx : static_cast<int64_t>(nonce))
         : -1;
     sig = sign_by_pubkey(pubkey, private_key, payload, scheme, leaf);
@@ -590,6 +582,137 @@ bool P2PTxQKH::is_full_pq_signed() const {
     std::string b_pub = sig.substr(a_len, 66);
     const size_t b_len = pq_sig_hex_len_for_pubkey(b_pub);
     return b_len > 0 && sig.size() == (a_len + 66 + b_len);
+}
+
+namespace {
+
+std::string qpl_pubkey_chk8(const std::string& pubkey_hex) {
+    std::string lower = pubkey_hex;
+    for (char& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    Digest32 h = sha256(lower);
+    return bytes_to_hex(std::vector<uint8_t>(h.begin(), h.begin() + 4));
+}
+
+std::string qpl_binding_hash(const std::string& network_version,
+                             const std::string& from_addr,
+                             uint64_t epoch,
+                             const std::string& new_pubkey_hex,
+                             const std::string& ref_txid) {
+    std::string pre = "QPL-UPGRADE-V1|" + network_version + "|" + from_addr + "|" +
+                      std::to_string(epoch) + "|" + new_pubkey_hex + "|" +
+                      ref_txid + "|256.00000000";
+    Digest32 d = sha3_256(pre);
+    return bytes_to_hex(std::vector<uint8_t>(d.begin(), d.end()));
+}
+
+} // namespace
+
+std::string P2PTxQKH::build_qpl_upgrade_to_field(const std::string& network_version,
+                                                 const std::string& from_addr,
+                                                 const std::string& current_pubkey_hex,
+                                                 uint64_t epoch,
+                                                 const std::string& new_pubkey_hex,
+                                                 const std::string& ref_txid) {
+    if (!is_valid_network_version_tag(network_version)) {
+        throw std::invalid_argument("Invalid network version for QPL-Upgrade");
+    }
+    if (!is_pq_pubkey_hex(current_pubkey_hex) || !is_pq_pubkey_hex(new_pubkey_hex)) {
+        throw std::invalid_argument("QPL-Upgrade requires valid 0x03 WOTS+ pubkeys");
+    }
+    if (current_pubkey_hex == new_pubkey_hex) {
+        throw std::invalid_argument("QPL-Upgrade new_pubkey must differ from current_pubkey");
+    }
+    if (ref_txid.size() != 64 || !is_valid_hex(ref_txid)) {
+        throw std::invalid_argument("QPL-Upgrade requires 64-hex ref_txid");
+    }
+    std::string ref_lower = ref_txid;
+    std::string new_lower = new_pubkey_hex;
+    for (char& c : ref_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    for (char& c : new_lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    std::string chk8 = qpl_pubkey_chk8(current_pubkey_hex);
+    std::string bind = qpl_binding_hash(network_version, from_addr, epoch, new_lower, ref_lower);
+    return std::string(QPL_UPGRADE_TO_PREFIX) + "QPL1." + QPL_TAG_UPGRADE + "." + chk8 + "." +
+           QPL_TAG_256 + "." + std::to_string(epoch) + "." + new_lower + "." + ref_lower + "." + bind;
+}
+
+bool P2PTxQKH::parse_and_verify_qpl_upgrade(const std::string& to_field,
+                                            const std::string& network_version,
+                                            const std::string& from_addr,
+                                            const std::string& current_pubkey_hex,
+                                            QplUpgradePayload& out,
+                                            std::string& err) {
+    const std::string pfx = std::string(QPL_UPGRADE_TO_PREFIX) + "QPL1.";
+    if (to_field.rfind(pfx, 0) != 0) {
+        err = "QPL-Upgrade payload must start with QPL-UPGRADE:QPL1.";
+        return false;
+    }
+    std::string body = to_field.substr(pfx.size());
+    std::vector<std::string> parts;
+    size_t pos = 0;
+    while (true) {
+        size_t dot = body.find('.', pos);
+        if (dot == std::string::npos) {
+            parts.push_back(body.substr(pos));
+            break;
+        }
+        parts.push_back(body.substr(pos, dot - pos));
+        pos = dot + 1;
+    }
+    if (parts.size() != 7) {
+        err = "QPL-Upgrade payload must have 7 dot-separated fields";
+        return false;
+    }
+    if (parts[0] != QPL_TAG_UPGRADE) {
+        err = "Invalid QPL-Upgrade upgrade-leaf tag";
+        return false;
+    }
+    std::string expected_chk8 = qpl_pubkey_chk8(current_pubkey_hex);
+    if (parts[1] != expected_chk8) {
+        err = "QPL-Upgrade pubkey checksum mismatch";
+        return false;
+    }
+    if (parts[2] != QPL_TAG_256) {
+        err = "Invalid QPL-Upgrade 256-QP tag";
+        return false;
+    }
+    if (parts[3].empty() || !std::all_of(parts[3].begin(), parts[3].end(), [](unsigned char c) { return std::isdigit(c) != 0; })) {
+        err = "Invalid QPL-Upgrade epoch";
+        return false;
+    }
+    uint64_t epoch = 0;
+    try {
+        epoch = std::stoull(parts[3]);
+    } catch (...) {
+        err = "Out-of-range QPL-Upgrade epoch";
+        return false;
+    }
+    const std::string& new_pk = parts[4];
+    const std::string& ref_txid = parts[5];
+    const std::string& bind = parts[6];
+    auto is_lower_hex = [](const std::string& s) {
+        return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) {
+            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        });
+    };
+    if (!is_pq_pubkey_hex(new_pk) || !is_lower_hex(new_pk) || new_pk == current_pubkey_hex) {
+        err = "Invalid or unchanged QPL-Upgrade new_pubkey";
+        return false;
+    }
+    if (ref_txid.size() != 64 || !is_lower_hex(ref_txid)) {
+        err = "Invalid QPL-Upgrade ref_txid";
+        return false;
+    }
+    std::string expected_bind = qpl_binding_hash(network_version, from_addr, epoch, new_pk, ref_txid);
+    if (bind != expected_bind) {
+        err = "QPL-Upgrade cryptographic binding hash mismatch";
+        return false;
+    }
+    out.epoch = epoch;
+    out.chk8 = parts[1];
+    out.new_pubkey_hex = new_pk;
+    out.ref_txid = ref_txid;
+    out.binding_hash = bind;
+    return true;
 }
 
 size_t P2PTxQKH::weight() const {

@@ -1112,68 +1112,141 @@ static void test_v7_network_replay_isolation() {
     assert(chain.submit_block(b8).valid);
 }
 
-static void test_pq_expanded_1024_leaves() {
-    std::vector<uint8_t> sk_a(32, 0x31);
-    std::vector<uint8_t> sk_b(32, 0x42);
-    auto pk_a = derive_pq_expanded_public_key(sk_a);
-    auto pk_b = derive_pq_expanded_public_key(sk_b);
-    assert(pk_a.size() == 33 && pk_a[0] == 0x04);
-    assert(is_pq_expanded_pubkey_hex(bytes_to_hex(pk_a)));
-    assert(pq_leaf_capacity_for_pubkey(bytes_to_hex(pk_a)) == 1024);
+static void test_qpl_upgrade_protocol() {
+    // Verify Testnet Protocol v8 activation height == 22450
+    assert(!is_protocol_active("01", 22449, 8));
+    assert(is_protocol_active("01", 22450, 8));
 
-    // Sign & verify at leaf #0, #128 (beyond 128-leaf limit), and #1023
-    std::vector<uint8_t> msg = {'q', 'p', '-', '1', '0', '2', '4'};
-    std::string sig_128 = quantum_expanded_signature_scheme().sign_with_leaf(sk_a, msg, 128);
-    std::string sig_1023 = quantum_expanded_signature_scheme().sign_with_leaf(sk_a, msg, 1023);
-    assert(sig_128.size() == QuantumExpandedSignatureScheme::SIG_HEX_LEN);
-    assert(quantum_expanded_signature_scheme().verify(bytes_to_hex(pk_a), msg, sig_128));
-    assert(quantum_expanded_signature_scheme().verify(bytes_to_hex(pk_a), msg, sig_1023));
-    assert(!quantum_expanded_signature_scheme().verify(bytes_to_hex(pk_b), msg, sig_128));
+    // Verify user's SHA-256 example checksum (0279be... -> d13c888c) & QPL1 payload builder/parser
+    const std::string example_pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+    Digest32 pk_h = sha256(example_pk);
+    std::string pk_h_hex = bytes_to_hex(std::vector<uint8_t>(pk_h.begin(), pk_h.end()));
+    assert(pk_h_hex.substr(0, 8) == "d13c888c");
 
-    bool threw_1024 = false;
-    try {
-        (void)quantum_expanded_signature_scheme().sign_with_leaf(sk_a, msg, 1024);
-    } catch (const std::out_of_range&) {
-        threw_1024 = true;
-    }
-    assert(threw_1024);
+    std::vector<uint8_t> sk_a0(32, 0x11);
+    std::vector<uint8_t> sk_a1(32, 0x22);
+    std::vector<uint8_t> sk_m(32, 0x33);
+    auto pk_a0 = derive_pq_public_key(sk_a0);
+    auto pk_a1 = derive_pq_public_key(sk_a1);
+    auto pk_m = derive_pq_public_key(sk_m);
+    std::string pk_a0_hex = bytes_to_hex(pk_a0);
+    std::string pk_a1_hex = bytes_to_hex(pk_a1);
+    std::string addr_a = derive_qkh_address(pk_a0, 0x78);
+    std::string addr_miner = derive_qkh_address(pk_m, 0x78);
 
-    // Gated behind Protocol v7 activation in Mempool & ChainState
-    std::string addr_a = derive_qkh_address(pk_a, 0x78);
-    std::string addr_b = derive_qkh_address(pk_b, 0x78);
     uint64_t t0 = 1764835200ULL;
     QuickPayChain chain("02");
-    chain.create_genesis(addr_a, Decimal::parse("100.00000000"), "0", t0);
-    for (uint64_t h = 1; h <= 6; ++h) {
+    chain.set_qpl_activation_height(10);
+    Block gen = chain.create_genesis(addr_a, Decimal::parse("100.00000000"), "0", t0);
+    std::string ref_txid = gen.header.block_hash; // confirmed coinbase ref for addr_a
+
+    // Mine 3 blocks to addr_a (400 QP total) + 6 blocks to addr_miner so coinbase_maturity=6 unlocks addr_a's 400 QP
+    for (uint64_t h = 1; h <= 9; ++h) {
+        const std::string& m = (h <= 3) ? addr_a : addr_miner;
         Block b = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + h * 10,
-                              addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+                              m, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
         assert(chain.submit_block(b).valid);
     }
 
-    P2PTxQKH tx;
-    tx.from = addr_a;
-    tx.to = addr_b;
-    tx.amount = Decimal::parse("5.00000000");
-    tx.fee = Decimal::parse("0.01000000");
-    tx.nonce = 0;
-    tx.script = "76a91404";
-    tx.pubkey = bytes_to_hex(pk_a);
-    tx.sign(sk_a, default_signature_scheme(), 500);
+    // Consume 12 leaves (below 10% = 13 threshold)
+    uint64_t nonce = 0;
+    uint64_t h = 10;
+    for (uint32_t leaf = 0; leaf < 12; ++leaf) {
+        P2PTxQKH tx;
+        tx.from = addr_a;
+        tx.to = addr_miner;
+        tx.amount = Decimal::parse("1.00000000");
+        tx.fee = Decimal::parse("0.01000000");
+        tx.nonce = nonce++;
+        tx.script = "76a91403";
+        tx.pubkey = pk_a0_hex;
+        tx.sign(sk_a0, default_signature_scheme(), leaf);
+        Block b = Block::mine("02", "1", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_miner, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {tx});
+        ++h;
+        assert(chain.submit_block(b).valid);
+    }
 
+    // At height 22 (QPL active >= 10), upgrading with only 12/128 leaves (< 10%) MUST fail
     Mempool mp(100);
-    auto pre_v7 = mp.add_tx(tx, chain);
-    assert(!pre_v7.accepted);
+    P2PTxQKH qpl_early;
+    qpl_early.from = addr_a;
+    qpl_early.to = P2PTxQKH::build_qpl_upgrade_to_field("02", addr_a, pk_a0_hex, 0, pk_a1_hex, ref_txid);
+    qpl_early.amount = Decimal::parse("256.00000000");
+    qpl_early.fee = Decimal::parse("0.50000000");
+    qpl_early.nonce = nonce;
+    qpl_early.script = P2PTxQKH::QPL_UPGRADE_SCRIPT;
+    qpl_early.pubkey = pk_a0_hex;
+    qpl_early.sign(sk_a0, default_signature_scheme(), 12);
+    auto early_res = mp.add_tx(qpl_early, chain);
+    assert(!early_res.accepted);
+    assert(early_res.reason.find("10%") != std::string::npos);
 
-    // Activate v7 at height 7 and sign with network binding using leaf #500
-    chain.set_v7_activation_height(7);
-    tx.sign_for_network(sk_a, "02", default_signature_scheme(), 500);
-    assert(mp.add_tx(tx, chain).accepted);
+    // Spend 13th leaf (leaf #12) so 13/128 (>= 10%) leaves are consumed
+    P2PTxQKH tx13;
+    tx13.from = addr_a;
+    tx13.to = addr_miner;
+    tx13.amount = Decimal::parse("1.00000000");
+    tx13.fee = Decimal::parse("0.01000000");
+    tx13.nonce = nonce++;
+    tx13.script = "76a91403";
+    tx13.pubkey = pk_a0_hex;
+    tx13.sign(sk_a0, default_signature_scheme(), 12);
+    Block b13 = Block::mine("02", "1", h, chain.tip().header.block_hash, t0 + h * 10,
+                            addr_miner, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {tx13});
+    ++h;
+    assert(chain.submit_block(b13).valid);
+    assert(chain.pq_leaves_used_on_chain(addr_a).size() == 13);
 
-    Block b7 = Block::mine("02", "1", 7, chain.tip().header.block_hash, t0 + 70,
-                           addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {tx});
-    assert(chain.submit_block(b7).valid);
-    assert(chain.is_pq_leaf_used(addr_a, 500));
-    assert(!chain.is_pq_leaf_used(addr_a, 501));
+    // Invalid ref_txid (unknown) MUST be rejected
+    P2PTxQKH qpl_bad_ref = qpl_early;
+    qpl_bad_ref.to = P2PTxQKH::build_qpl_upgrade_to_field("02", addr_a, pk_a0_hex, 0, pk_a1_hex, std::string(64, 'a'));
+    qpl_bad_ref.nonce = nonce;
+    qpl_bad_ref.sign(sk_a0, default_signature_scheme(), 13);
+    assert(!mp.add_tx(qpl_bad_ref, chain).accepted);
+
+    // Valid QPL-Upgrade using confirmed ref_txid, 13/128 used, paying 256 QP immediately to miner
+    P2PTxQKH qpl_ok = qpl_early;
+    qpl_ok.to = P2PTxQKH::build_qpl_upgrade_to_field("02", addr_a, pk_a0_hex, 0, pk_a1_hex, ref_txid);
+    qpl_ok.nonce = nonce++;
+    qpl_ok.sign(sk_a0, default_signature_scheme(), 13);
+    assert(mp.add_tx(qpl_ok, chain).accepted);
+
+    Decimal miner_bal_before = chain.balance_of(addr_miner);
+    Block b_up = Block::mine("02", "1", h, chain.tip().header.block_hash, t0 + h * 10,
+                             addr_miner, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {qpl_ok});
+    ++h;
+    assert(chain.submit_block(b_up).valid);
+
+    // 1. Miner immediately receives 256 QP spendable credit
+    assert(chain.balance_of(addr_miner) >= miner_bal_before + Decimal::parse("256.00000000"));
+    // 2. Epoch rotated to 1, active pubkey updated, remaining old leaves burned (reset to 0 used / 128 available)
+    assert(chain.pq_epoch(addr_a) == 1);
+    assert(chain.active_pq_pubkey(addr_a) == pk_a1_hex);
+    assert(chain.pq_leaves_used_on_chain(addr_a).empty());
+    assert(chain.is_qpl_ref_txid_used(ref_txid));
+
+    // 3. Old key (pk_a0) is retired and CANNOT sign anymore; new key (pk_a1) signs on the SAME addr_a!
+    Mempool mp2(100);
+    P2PTxQKH spend_old;
+    spend_old.from = addr_a;
+    spend_old.to = addr_miner;
+    spend_old.amount = Decimal::parse("1.00000000");
+    spend_old.fee = Decimal::parse("0.01000000");
+    spend_old.nonce = nonce;
+    spend_old.script = "76a91403";
+    spend_old.pubkey = pk_a0_hex;
+    spend_old.sign(sk_a0, default_signature_scheme(), 14);
+    assert(!mp2.add_tx(spend_old, chain).accepted);
+
+    P2PTxQKH spend_new = spend_old;
+    spend_new.pubkey = pk_a1_hex;
+    spend_new.sign(sk_a1, default_signature_scheme(), 0);
+    assert(mp2.add_tx(spend_new, chain).accepted);
+    Block b_new = Block::mine("02", "1", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_miner, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {spend_new});
+    ++h;
+    assert(chain.submit_block(b_new).valid);
 }
 
 int main() {
@@ -1191,7 +1264,7 @@ int main() {
     test_miner_midstate_and_prefix_comparison();
     test_adversarial_security_hardening();
     test_v7_network_replay_isolation();
-    test_pq_expanded_1024_leaves();
+    test_qpl_upgrade_protocol();
     std::cout << "ALL QUICKPAY UNIT & ASSERT TAMPER TESTS PASSED\n";
     return 0;
 }

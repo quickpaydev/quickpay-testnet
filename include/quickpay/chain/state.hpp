@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace quickpay {
@@ -92,6 +93,14 @@ public:
     void set_v7_activation_height(uint64_t height) { v7_activation_height_ = height; }
     uint64_t v7_activation_height() const { return v7_activation_height_; }
     bool is_v7_active_at(uint64_t height) const;
+    void set_qpl_activation_height(uint64_t height) { qpl_activation_height_ = height; }
+    uint64_t qpl_activation_height() const { return qpl_activation_height_; }
+    bool is_qpl_active_at(uint64_t height) const;
+    uint64_t pq_epoch(const std::string& qkh_addr) const;
+    std::string active_pq_pubkey(const std::string& qkh_addr) const;
+    bool is_qpl_ref_txid_used(const std::string& ref_txid) const;
+    bool is_valid_qpl_ref_txid_for_addr(const std::string& ref_txid, const std::string& qkh_addr) const;
+    bool is_pq_pubkey_retired_or_active(const std::string& pubkey_hex) const;
     ProtocolUpgrade active_protocol_upgrade() const;
     uint32_t active_protocol_version() const;
 
@@ -140,6 +149,19 @@ private:
     size_t max_block_weight_;
     const ISignatureScheme& scheme_;
     uint64_t v7_activation_height_ = PROTOCOL_V7_UNACTIVATED;
+    uint64_t qpl_activation_height_ = PROTOCOL_V7_UNACTIVATED;
+
+    struct ChainExecState {
+        std::map<std::string, Decimal> balances;
+        std::map<std::string, uint64_t> nonces;
+        std::vector<ImmatureReward> immature_rewards;
+        std::unordered_map<std::string, std::array<uint64_t, 2>> used_pq_leaves;
+        std::map<std::string, uint64_t> pq_epochs;
+        std::map<std::string, std::string> active_pq_pubkeys;
+        std::unordered_set<std::string> retired_pq_pubkeys;
+        std::unordered_set<std::string> used_qpl_ref_txids;
+        std::unordered_map<std::string, std::pair<std::string, std::string>> tx_parties;
+    };
 
     std::vector<Block> blocks_;
     std::unordered_map<std::string, BlockEntry> block_index_;
@@ -147,7 +169,12 @@ private:
     std::deque<std::string> orphan_fifo_;
     std::deque<std::string> sidechain_fifo_;
     std::unordered_map<std::string, uint64_t> tx_height_index_;
-    std::unordered_map<std::string, std::array<uint64_t, 16>> used_pq_leaves_;
+    std::unordered_map<std::string, std::array<uint64_t, 2>> used_pq_leaves_;
+    std::map<std::string, uint64_t> pq_epochs_;
+    std::map<std::string, std::string> active_pq_pubkeys_;
+    std::unordered_set<std::string> retired_pq_pubkeys_;
+    std::unordered_set<std::string> used_qpl_ref_txids_;
+    std::unordered_map<std::string, std::pair<std::string, std::string>> tx_parties_;
     std::map<std::string, Decimal> balances_;
     std::map<std::string, uint64_t> nonces_;
     std::vector<ImmatureReward> immature_rewards_;
@@ -163,11 +190,14 @@ private:
                                            const std::string& seg1_tlv,
                                            const std::string& seg2_json) const;
 
+    ChainExecState snapshot_exec_state() const;
+    void apply_exec_state(ChainExecState&& st);
+
     static bool apply_block_to_state(const Block& block,
+                                     const std::string& network_version,
                                      uint64_t coinbase_maturity,
-                                     std::map<std::string, Decimal>& balances,
-                                     std::map<std::string, uint64_t>& nonces,
-                                     std::vector<ImmatureReward>& immature_rewards,
+                                     uint64_t qpl_activation_height,
+                                     ChainExecState& st,
                                      std::string& err);
 
     void rebuild_tx_height_index();

@@ -57,19 +57,19 @@ namespace {
 
 std::vector<std::pair<std::string, uint32_t>> extract_tx_pq_leaves(const P2PTxQKH& tx) {
     std::vector<std::pair<std::string, uint32_t>> out;
-    if (is_any_pq_pubkey_hex(tx.pubkey)) {
-        if (auto leaf = extract_pq_leaf_index_for_pubkey(tx.pubkey, tx.sig)) {
+    if (is_pq_pubkey_hex(tx.pubkey)) {
+        if (auto leaf = extract_pq_leaf_index(tx.sig)) {
             out.emplace_back(tx.from, *leaf);
         }
     }
     if (tx.is_qr_mutual()) {
-        const size_t a_sig_len = is_pq_expanded_pubkey_hex(tx.pubkey)
-            ? QuantumExpandedSignatureScheme::SIG_HEX_LEN
-            : (is_pq_pubkey_hex(tx.pubkey) ? QuantumHashSignatureScheme::SIG_HEX_LEN : 128);
+        const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
+            ? QuantumHashSignatureScheme::SIG_HEX_LEN
+            : 128;
         if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
             std::string b_pub = tx.sig.substr(a_sig_len, 66);
-            if (is_any_pq_pubkey_hex(b_pub)) {
-                if (auto b_leaf = extract_pq_leaf_index_for_pubkey(b_pub, tx.sig.substr(a_sig_len + 66))) {
+            if (is_pq_pubkey_hex(b_pub)) {
+                if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
                     out.emplace_back(tx.to, *b_leaf);
                 }
             }
@@ -81,7 +81,7 @@ std::vector<std::pair<std::string, uint32_t>> extract_tx_pq_leaves(const P2PTxQK
 } // namespace
 
 bool Mempool::is_pending_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const {
-    if (leaf_idx >= QuantumExpandedSignatureScheme::LEAF_COUNT) return false;
+    if (leaf_idx >= QuantumHashSignatureScheme::LEAF_COUNT) return false;
     auto it = pending_pq_leaves_.find(qkh_addr);
     if (it == pending_pq_leaves_.end()) return false;
     return (it->second[leaf_idx >> 6] & (1ULL << (leaf_idx & 63U))) != 0ULL;
@@ -113,7 +113,7 @@ std::vector<uint32_t> Mempool::pending_pq_leaves_for_address(const std::string& 
     std::vector<uint32_t> out;
     auto it = pending_pq_leaves_.find(qkh_addr);
     if (it == pending_pq_leaves_.end()) return out;
-    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumExpandedSignatureScheme::LEAF_COUNT); ++i) {
+    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
         if ((it->second[i >> 6] & (1ULL << (i & 63U))) != 0ULL) {
             out.push_back(i);
         }
@@ -142,8 +142,53 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
                                const LeafConflictFn& external_leaf_used) {
     std::lock_guard<std::mutex> lk(mu_);
     const std::string& ver = chain.network_params().version_tag;
-    if (!is_valid_qkh_address_for_network(tx.from, ver) ||
-        !is_valid_qkh_address_for_network(tx.to, ver)) {
+    if (!is_valid_qkh_address_for_network(tx.from, ver)) {
+        return {false, "", "Invalid sender QKH address"};
+    }
+    if (tx.is_qpl_upgrade()) {
+        if (!chain.is_qpl_active_at(chain.height())) {
+            return {false, "", "QPL-Upgrade protocol activates at height " + std::to_string(chain.qpl_activation_height())};
+        }
+        if (tx.amount.raw() != P2PTxQKH::QPL_UPGRADE_COST_RAW) {
+            return {false, "", "QPL-Upgrade requires exact 256.00000000 QP fee"};
+        }
+        QplUpgradePayload qpl;
+        std::string qerr;
+        if (!P2PTxQKH::parse_and_verify_qpl_upgrade(tx.to, ver, tx.from, tx.pubkey, qpl, qerr)) {
+            return {false, "", "Invalid QPL-Upgrade payload: " + qerr};
+        }
+        if (qpl.epoch != chain.pq_epoch(tx.from)) {
+            return {false, "", "QPL-Upgrade epoch mismatch"};
+        }
+        if (chain.pq_leaves_used_on_chain(tx.from).size() < P2PTxQKH::QPL_MIN_USED_LEAVES) {
+            return {false, "", "QPL-Upgrade requires at least 10% (13/128) leaves consumed before upgrading"};
+        }
+        if (!chain.is_valid_qpl_ref_txid_for_addr(qpl.ref_txid, tx.from)) {
+            return {false, "", "QPL-Upgrade reference txid is not an available confirmed transaction for this address"};
+        }
+        if (chain.is_pq_pubkey_retired_or_active(qpl.new_pubkey_hex)) {
+            return {false, "", "QPL-Upgrade new_pubkey already used or retired"};
+        }
+        for (const auto& kv : txs_by_id_) {
+            const P2PTxQKH& existing = kv.second.tx;
+            if (!existing.is_qpl_upgrade()) continue;
+            if (existing.from == tx.from && existing.nonce != tx.nonce) {
+                return {false, "", "Pending QPL-Upgrade already in mempool for this address"};
+            }
+            QplUpgradePayload eqpl;
+            std::string eqerr;
+            if (P2PTxQKH::parse_and_verify_qpl_upgrade(existing.to, ver, existing.from, existing.pubkey, eqpl, eqerr)) {
+                if (existing.nonce != tx.nonce || existing.from != tx.from) {
+                    if (eqpl.ref_txid == qpl.ref_txid) {
+                        return {false, "", "QPL-Upgrade reference txid already pending in mempool"};
+                    }
+                    if (eqpl.new_pubkey_hex == qpl.new_pubkey_hex) {
+                        return {false, "", "QPL-Upgrade new_pubkey already pending in mempool"};
+                    }
+                }
+            }
+        }
+    } else if (!is_valid_qkh_address_for_network(tx.to, ver)) {
         return {false, "", "Invalid QKH address"};
     }
     if (!tx.amount.is_positive()) {
@@ -158,14 +203,16 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
         return {false, "", "Transaction fee below minimum fee-per-weight relay policy"};
     }
     const bool v7_active = chain.is_v7_active_at(chain.height());
-    if (!v7_active && is_pq_expanded_pubkey_hex(tx.pubkey)) {
-        return {false, "", "Expanded 1024-leaf WOTS+ (0x04) requires Protocol v7 activation"};
-    }
     if (!tx.verify_signature_for_network(ver, v7_active, scheme_)) {
         return {false, "", "Invalid transaction signature"};
     }
     try {
-        if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, ver)) {
+        const std::string active_pk = chain.active_pq_pubkey(tx.from);
+        if (!active_pk.empty()) {
+            if (tx.pubkey != active_pk) {
+                return {false, "", "Transaction pubkey does not match active upgraded WOTS+ epoch key"};
+            }
+        } else if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, ver)) {
             return {false, "", "Transaction pubkey does not match 'from' QKH address"};
         }
     } catch (...) {

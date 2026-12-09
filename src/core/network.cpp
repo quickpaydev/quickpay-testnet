@@ -74,7 +74,8 @@ const std::vector<ProtocolUpgrade>& network_upgrades(const std::string& version_
         {4, 9500, "QP-PQ-SHA3 Quantum Resistance"},
         {5, 10000, "QP-PQ-SHA3 & QPQR-R Quantum-Only Enforcement"},
         {6, 11260, "ASERT Clamped Re-Anchoring"},
-        {7, PROTOCOL_V7_UNACTIVATED, "Cross-Network TX Replay Isolation"}
+        {7, PROTOCOL_V7_UNACTIVATED, "Cross-Network TX Replay Isolation"},
+        {8, PROTOCOL_QPL_TESTNET_HEIGHT, "QPL-Upgrade Protocol"}
     };
     static const std::vector<ProtocolUpgrade> kMainnetUpgrades = {
         {1, 0, "QKH-TLV-3S Genesis"},
@@ -82,11 +83,13 @@ const std::vector<ProtocolUpgrade>& network_upgrades(const std::string& version_
         {3, 0, "P2P Mesh Peer Discovery & Sync Hardening"},
         {4, 0, "QP-PQ-SHA3 Quantum Resistance"},
         {5, 0, "QP-PQ-SHA3 & QPQR-R Quantum-Only Enforcement"},
-        {7, PROTOCOL_V7_UNACTIVATED, "Cross-Network TX Replay Isolation"}
+        {7, PROTOCOL_V7_UNACTIVATED, "Cross-Network TX Replay Isolation"},
+        {8, PROTOCOL_V7_UNACTIVATED, "QPL-Upgrade Protocol"}
     };
     static const std::vector<ProtocolUpgrade> kDefaultUpgrades = {
         {1, 0, "QKH-TLV-3S Genesis"},
-        {7, PROTOCOL_V7_UNACTIVATED, "Cross-Network TX Replay Isolation"}
+        {7, PROTOCOL_V7_UNACTIVATED, "Cross-Network TX Replay Isolation"},
+        {8, PROTOCOL_V7_UNACTIVATED, "QPL-Upgrade Protocol"}
     };
     if (version_tag == "00") {
         return kMainnetUpgrades;

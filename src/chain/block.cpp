@@ -180,9 +180,20 @@ Block Block::mine(const std::string& version,
 
     Decimal total_fees;
     for (const auto& tx : p2p_txs) {
-        if (!is_valid_qkh_address_for_network(tx.from, version) ||
-            !is_valid_qkh_address_for_network(tx.to, version)) {
-            throw std::invalid_argument("Invalid QKH address in P2P transaction");
+        if (!is_valid_qkh_address_for_network(tx.from, version)) {
+            throw std::invalid_argument("Invalid sender QKH address in P2P transaction");
+        }
+        if (tx.is_qpl_upgrade()) {
+            QplUpgradePayload qpl;
+            std::string qerr;
+            if (!P2PTxQKH::parse_and_verify_qpl_upgrade(tx.to, version, tx.from, tx.pubkey, qpl, qerr)) {
+                throw std::invalid_argument("Invalid QPL-Upgrade payload: " + qerr);
+            }
+            if (tx.amount.raw() != P2PTxQKH::QPL_UPGRADE_COST_RAW) {
+                throw std::invalid_argument("QPL-Upgrade amount must equal 256.00000000 QP");
+            }
+        } else if (!is_valid_qkh_address_for_network(tx.to, version)) {
+            throw std::invalid_argument("Invalid recipient QKH address in P2P transaction");
         }
         if (!tx.amount.is_positive() || tx.fee.is_negative()) {
             throw std::invalid_argument("Invalid monetary amount or fee in P2P transaction");

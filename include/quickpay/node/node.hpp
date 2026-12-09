@@ -164,6 +164,8 @@ public:
     std::optional<TxLookupInfo> get_tx_details(const std::string& tx_id) const;
     std::vector<AddressTxRecord> get_address_txs(const std::string& qkh_addr, size_t limit = 100) const;
     std::vector<uint32_t> used_pq_leaves_for_address(const std::string& qkh_addr) const;
+    uint64_t pq_epoch_of(const std::string& qkh_addr) const;
+    std::string active_pq_pubkey_of(const std::string& qkh_addr) const;
     bool is_pq_leaf_db_healthy() const;
     std::string pq_leaf_db_error() const;
     void set_v7_activation_height(uint64_t height);

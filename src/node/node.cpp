@@ -233,11 +233,8 @@ void QuickPayNode::load_exposed_pq_leaves_unlocked() {
                     fail_db("Out-of-range WOTS+ leaf key in exposed_pq_leaves.json: " + lstr);
                     return;
                 }
-                const size_t max_leaves = chain_.is_v7_active_at(chain_.height())
-                    ? QuantumExpandedSignatureScheme::LEAF_COUNT
-                    : QuantumHashSignatureScheme::LEAF_COUNT;
-                if (leaf >= max_leaves) {
-                    fail_db("WOTS+ leaf index out of bounds in exposed_pq_leaves.json: " + lstr);
+                if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) {
+                    fail_db("WOTS+ leaf index >= 128 in exposed_pq_leaves.json: " + lstr);
                     return;
                 }
                 if (!lkv.second.is_string() || !is_valid_hex64_lower(lkv.second.as_string())) {
@@ -348,19 +345,19 @@ bool QuickPayNode::record_exposed_tx_leaves_unlocked(const P2PTxQKH& tx, bool pe
             changed = true;
         }
     };
-    if (is_any_pq_pubkey_hex(tx.pubkey)) {
-        if (auto leaf = extract_pq_leaf_index_for_pubkey(tx.pubkey, tx.sig)) {
+    if (is_pq_pubkey_hex(tx.pubkey)) {
+        if (auto leaf = extract_pq_leaf_index(tx.sig)) {
             record_one(tx.from, *leaf);
         }
     }
     if (tx.is_qr_mutual()) {
-        const size_t a_sig_len = is_pq_expanded_pubkey_hex(tx.pubkey)
-            ? QuantumExpandedSignatureScheme::SIG_HEX_LEN
-            : (is_pq_pubkey_hex(tx.pubkey) ? QuantumHashSignatureScheme::SIG_HEX_LEN : 128);
+        const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
+            ? QuantumHashSignatureScheme::SIG_HEX_LEN
+            : 128;
         if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
             std::string b_pub = tx.sig.substr(a_sig_len, 66);
-            if (is_any_pq_pubkey_hex(b_pub)) {
-                if (auto b_leaf = extract_pq_leaf_index_for_pubkey(b_pub, tx.sig.substr(a_sig_len + 66))) {
+            if (is_pq_pubkey_hex(b_pub)) {
+                if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
                     record_one(tx.to, *b_leaf);
                 }
             }
@@ -2130,6 +2127,16 @@ std::vector<uint32_t> QuickPayNode::used_pq_leaves_for_address(const std::string
         }
     }
     return std::vector<uint32_t>(leaves.begin(), leaves.end());
+}
+
+uint64_t QuickPayNode::pq_epoch_of(const std::string& qkh_addr) const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return chain_.pq_epoch(qkh_addr);
+}
+
+std::string QuickPayNode::active_pq_pubkey_of(const std::string& qkh_addr) const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return chain_.active_pq_pubkey(qkh_addr);
 }
 
 bool QuickPayNode::is_pq_leaf_db_healthy() const {
