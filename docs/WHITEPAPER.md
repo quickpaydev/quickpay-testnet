@@ -69,9 +69,9 @@ Every transaction (`P2PTxQKH`) serializes canonically using sorted JSON keys (`a
 
 - **Standard Spend:** `script = "76a91403"` (`QP-PQ-SHA3`), carrying a single 4744-hex-char signature.
 - **Two-Party Mutual QR-Pay (`script = "515201"`):**
-  1. **Payer** signs the 7-field intent with an unused PQ leaf (`sig_A`, `4744` hex chars) and emits a TLV barcode payload (`QPQR-R:<body_tlv>6300004<crc4>`, where `crc4 = QP-Hash256(body || "6300004")[0..3]`).
+  1. **Payer** signs the 7-field intent with an unused PQ leaf (`sig_A`, `4744` hex chars) and emits a TLV barcode payload (`QPQR-R:<body_tlv>6300004<crc4>`, where `crc4` is the first 4 lowercase hex chars of `QP-Hash256(body || "6300004")`).
   2. **Visual QR Compression (`QPQR-R:B`):** Because a `QP-PQ-SHA3` payload exceeds QR byte-mode Version 40 capacity (`23,648` bits), mobile/QR encoders serialize compact binary (`0x01 || len-prefixed fields || sig_bytes || 4B hash`), encode via **Base45**, and write prefix `QPQR-R:B` in **QR Alphanumeric mode** (`5.5` bits/char), fitting comfortably inside Version 38–40 EC Level `L` (`<= 4,296` chars).
-  3. **Recipient** scans and verifies `sig_A` and `from == Address(pubkey)`, selects an unused Recipient PQ leaf, signs `SHA3` over `"QPQR1-ACCEPT:" || canonical_tx_id_preimage || rec_pubkey_bytes` (`sig_B`), sets `sig = sig_A || rec_pubkey_hex || sig_B` (`4744 + 66 + 4744 = 9554` hex chars), and broadcasts via `sendrawtransaction`.
+  3. **Recipient** scans and verifies `sig_A` and `from == Address(pubkey)`, selects an unused Recipient PQ leaf, computes `a_tx_id = QP-Hash256(tx_a.canonical_json())` (where `tx_a` carries `sig = sig_A`), signs the 64-byte ASCII hex `a_tx_id` (`sig_B`), sets `sig = sig_A || rec_pubkey_hex || sig_B` (`4744 + 66 + 4744 = 9554` hex chars), and broadcasts via `sendrawtransaction`.
 
 ---
 
