@@ -7,6 +7,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
 #include <mutex>
 #include <sstream>
@@ -52,6 +53,7 @@ int main(int argc, char* argv[]) {
     uint16_t mining_port = 0;
     bool daemon_mode = false;
     bool no_dns_seed = false;
+    bool in_memory = false;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
@@ -76,6 +78,8 @@ int main(int argc, char* argv[]) {
             mining_listen = argv[++i];
         } else if (arg == "--data-dir" && i + 1 < argc) {
             cfg.data_dir = argv[++i];
+        } else if (arg == "--in-memory") {
+            in_memory = true;
         } else if (arg == "--diff" && i + 1 < argc) {
             cfg.difficulty_prefix = argv[++i];
         } else if (arg == "--miner" && i + 1 < argc) {
@@ -108,6 +112,25 @@ int main(int argc, char* argv[]) {
         if (const char* env_tok = std::getenv("QUICKPAY_RPC_TOKEN")) {
             rpc_token = env_tok;
         }
+    }
+
+    if (!in_memory && cfg.data_dir.empty() && cfg.network != NetworkType::Regtest) {
+        std::filesystem::path base_dir;
+#ifdef _WIN32
+        if (const char* appdata = std::getenv("LOCALAPPDATA")) {
+            base_dir = std::filesystem::path(appdata) / "QuickPay";
+        } else if (const char* userprof = std::getenv("USERPROFILE")) {
+            base_dir = std::filesystem::path(userprof) / ".quickpay";
+        }
+#else
+        if (const char* home = std::getenv("HOME")) {
+            base_dir = std::filesystem::path(home) / ".quickpay";
+        }
+#endif
+        if (base_dir.empty()) {
+            base_dir = std::filesystem::current_path();
+        }
+        cfg.data_dir = (base_dir / ("data_" + net.name)).string();
     }
 
     if (!no_dns_seed && cfg.seed_peers.empty() && cfg.network == NetworkType::Testnet) {
