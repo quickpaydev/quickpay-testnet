@@ -2218,9 +2218,11 @@ private:
             }
             const std::string from_net_addr = display_address_for_network(*e);
             JsonObject info = rpc_call("getblockchaininfo").as_object();
-            const bool qpl_active = info.count("qpl_active") && info.at("qpl_active").as_bool();
             const int64_t qpl_h = info.count("qpl_activation_height") ? info.at("qpl_activation_height").as_int() : 22450;
             const int64_t cur_h = info.at("height").as_int();
+            const bool qpl_active = info.count("qpl_active")
+                ? info.at("qpl_active").as_bool()
+                : (cur_h >= qpl_h);
             if (!qpl_active) {
                 QMessageBox::information(this, "QPL-Upgrade Scheduled",
                     QString::fromStdString("QPL-Upgrade (Leaf Refill) activates at height #" + std::to_string(qpl_h) +
