@@ -801,6 +801,54 @@ static void test_mining_pool_cache_and_interruptible_solo_mine() {
         std::chrono::steady_clock::now() - stop_t0).count();
     assert(solo_stop_ms < 1500);
 
+    // Verify two nodes mining divergent forks while offline re-sync cleanly upon reconnection
+    fs::path dirA = fs::temp_directory_path() / "qp_test_offline_fork_a";
+    fs::path dirB = fs::temp_directory_path() / "qp_test_offline_fork_b";
+    fs::remove_all(dirA);
+    fs::remove_all(dirB);
+    std::string minerA = derive_qkh_address(std::vector<uint8_t>(33, 0x04), net.address_prefix_byte);
+    std::string minerB = derive_qkh_address(std::vector<uint8_t>(33, 0x05), net.address_prefix_byte);
+
+    NodeConfig cfgA;
+    cfgA.network = NetworkType::Regtest;
+    cfgA.data_dir = dirA.string();
+    cfgA.p2p_port = 0;
+    cfgA.miner = minerA;
+    cfgA.enable_rpc = false;
+
+    NodeConfig cfgB = cfgA;
+    cfgB.data_dir = dirB.string();
+    cfgB.miner = minerB;
+
+    QuickPayNode nodeA(cfgA);
+    QuickPayNode nodeB(cfgB);
+    Block gen = nodeA.create_genesis(minerA, Decimal::parse(net.default_reward), 1764835200ULL);
+    assert(nodeB.submit_wire_block(gen.serialize_wire()).valid);
+    for (int i = 0; i < 2; ++i) {
+        Block blk = nodeA.mine_one_block(minerA);
+        assert(nodeB.submit_wire_block(blk.serialize_wire()).valid);
+    }
+
+    // Disconnected offline mining: A mines 2 blocks (5 total = gen+4), B mines 5 blocks (8 total = gen+7)
+    for (int i = 0; i < 2; ++i) nodeA.mine_one_block(minerA);
+    for (int i = 0; i < 5; ++i) nodeB.mine_one_block(minerB);
+    assert(nodeA.get_status().height == 5);
+    assert(nodeB.get_status().height == 8);
+
+    nodeA.start();
+    nodeB.start();
+    assert(nodeA.connect_peer("127.0.0.1", nodeB.p2p_port()));
+    assert(wait_until([&]() {
+        auto sa = nodeA.get_status();
+        auto sb = nodeB.get_status();
+        return sa.height == 8 && sb.height == 8 && sa.tip_hash == sb.tip_hash;
+    }, 8000));
+
+    nodeA.stop();
+    nodeB.stop();
+    fs::remove_all(dirA);
+    fs::remove_all(dirB);
+
     fs::remove_all(dir);
 }
 
