@@ -1772,6 +1772,17 @@ ValidationResult QuickPayNode::submit_wire_block_internal(const std::string& wir
                 }
             }
             mempool_.on_block_connected(res.connected_txs, chain_);
+            bool qpl_rotated = false;
+            for (const auto& ctx : res.connected_txs) {
+                if (ctx.is_qpl_upgrade()) {
+                    if (exposed_pq_leaves_.erase(ctx.from) > 0) {
+                        qpl_rotated = true;
+                    }
+                }
+            }
+            if (qpl_rotated && pq_leaf_db_healthy_) {
+                (void)save_exposed_pq_leaves_unlocked();
+            }
             mp_size = mempool_.size();
             persist_block_unlocked(tip_b, res.reorg_occurred || new_height > prev_height + 1);
         }
@@ -2152,6 +2163,11 @@ std::string QuickPayNode::pq_leaf_db_error() const {
 void QuickPayNode::set_v7_activation_height(uint64_t height) {
     std::lock_guard<std::mutex> lk(state_mu_);
     chain_.set_v7_activation_height(height);
+}
+
+void QuickPayNode::set_qpl_activation_height(uint64_t height) {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    chain_.set_qpl_activation_height(height);
 }
 
 std::pair<Decimal, Decimal> QuickPayNode::estimate_fee(int target_blocks, size_t tx_weight) const {

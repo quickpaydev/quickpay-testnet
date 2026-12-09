@@ -169,6 +169,7 @@ public:
     bool is_pq_leaf_db_healthy() const;
     std::string pq_leaf_db_error() const;
     void set_v7_activation_height(uint64_t height);
+    void set_qpl_activation_height(uint64_t height);
     std::pair<Decimal, Decimal> estimate_fee(int target_blocks, size_t tx_weight = 320) const;
 
 private:

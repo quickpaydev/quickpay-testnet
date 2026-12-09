@@ -192,7 +192,7 @@ bool QuickPayChain::is_valid_qpl_ref_txid_for_addr(const std::string& ref_txid, 
     if (is_qpl_ref_txid_used(ref_txid)) return false;
     auto it = tx_parties_.find(ref_txid);
     if (it == tx_parties_.end()) return false;
-    return it->second.first == qkh_addr || it->second.second == qkh_addr;
+    return it->second.second == qkh_addr;
 }
 
 bool QuickPayChain::is_pq_pubkey_retired_or_active(const std::string& pubkey_hex) const {
@@ -723,9 +723,8 @@ bool QuickPayChain::apply_block_to_state(const Block& block,
                     return false;
                 }
                 auto rit = st.tx_parties.find(qpl.ref_txid);
-                if (rit == st.tx_parties.end() ||
-                    (rit->second.first != tx.from && rit->second.second != tx.from)) {
-                    err = "QPL-Upgrade reference txid is not a confirmed transaction for this address";
+                if (rit == st.tx_parties.end() || rit->second.second != tx.from) {
+                    err = "QPL-Upgrade reference txid is not an incoming/coinbase transaction for this address";
                     return false;
                 }
                 bool pk_in_use = (st.retired_pq_pubkeys.find(qpl.new_pubkey_hex) != st.retired_pq_pubkeys.end());

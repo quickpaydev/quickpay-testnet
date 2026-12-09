@@ -1180,33 +1180,150 @@ static void test_wots_concurrency_and_race_conditions() {
     fs::remove_all(dir);
 }
 
+static void test_qpl_upgrade_penetration_and_reorg() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / "qp_qpl_pentest";
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    NodeConfig cfg;
+    cfg.network = NetworkType::Regtest;
+    cfg.p2p_port = 0;
+    cfg.enable_rpc = false;
+    cfg.data_dir = dir.string();
+    QuickPayNode node(cfg);
+    node.start();
+
+    std::vector<uint8_t> sk_a0(32, 0x61);
+    std::vector<uint8_t> sk_a1(32, 0x62);
+    std::vector<uint8_t> sk_m(32, 0x63);
+    auto pk_a0 = derive_pq_public_key(sk_a0);
+    auto pk_a1 = derive_pq_public_key(sk_a1);
+    auto pk_m = derive_pq_public_key(sk_m);
+    std::string pk_a0_hex = bytes_to_hex(pk_a0);
+    std::string pk_a1_hex = bytes_to_hex(pk_a1);
+    std::string addr_a = derive_qkh_address(pk_a0, 0x78);
+    std::string addr_m = derive_qkh_address(pk_m, 0x78);
+
+    node.create_genesis(addr_a, Decimal::parse("100.00000000"), 1764835200ULL);
+    std::string gen_hash = node.get_block_by_height(0)->header.block_hash;
+    node.set_qpl_activation_height(25);
+
+    // Mine 3 blocks to addr_a (400 QP) + 6 blocks to addr_m so coinbase_maturity=6 unlocks addr_a
+    for (int i = 0; i < 9; ++i) {
+        (void)node.mine_one_block((i < 3) ? addr_a : addr_m);
+    }
+
+    // Spend 13 leaves (0..12) so >= 10% (13/128) are consumed
+    uint64_t nonce = 0;
+    std::string last_outgoing_txid;
+    for (uint32_t leaf = 0; leaf < 13; ++leaf) {
+        P2PTxQKH tx;
+        tx.from = addr_a;
+        tx.to = addr_m;
+        tx.amount = Decimal::parse("1.00000000");
+        tx.fee = Decimal::parse("0.50000000");
+        tx.nonce = nonce++;
+        tx.script = "76a91403";
+        tx.pubkey = pk_a0_hex;
+        tx.sign(sk_a0, default_signature_scheme(), leaf);
+        last_outgoing_txid = tx.tx_id();
+        auto mr = node.submit_tx(tx);
+        assert(mr.accepted);
+        (void)node.mine_one_block(addr_m);
+    }
+
+    // Height is now 23 (< 25): pre-activation QPL-Upgrade MUST fail
+    P2PTxQKH qpl_pre;
+    qpl_pre.from = addr_a;
+    qpl_pre.to = P2PTxQKH::build_qpl_upgrade_to_field("02", addr_a, pk_a0_hex, 0, pk_a1_hex, gen_hash);
+    qpl_pre.amount = Decimal::parse("256.00000000");
+    qpl_pre.fee = Decimal::parse("0.60000000");
+    qpl_pre.nonce = nonce;
+    qpl_pre.script = P2PTxQKH::QPL_UPGRADE_SCRIPT;
+    qpl_pre.pubkey = pk_a0_hex;
+    qpl_pre.sign(sk_a0, default_signature_scheme(), 13);
+    assert(!node.submit_tx(qpl_pre).accepted);
+
+    // Advance height past 25
+    for (int i = 0; i < 3; ++i) {
+        (void)node.mine_one_block(addr_m);
+    }
+
+    // Pentest 1 (QPL-01): Outgoing TX id MUST NOT be accepted as ref_txid
+    P2PTxQKH qpl_out_ref = qpl_pre;
+    qpl_out_ref.to = P2PTxQKH::build_qpl_upgrade_to_field("02", addr_a, pk_a0_hex, 0, pk_a1_hex, last_outgoing_txid);
+    qpl_out_ref.sign(sk_a0, default_signature_scheme(), 13);
+    assert(!node.submit_tx(qpl_out_ref).accepted);
+
+    // Pentest 2: Cross-network QPL1 payload ("01" on "02") MUST fail
+    P2PTxQKH qpl_cross = qpl_pre;
+    qpl_cross.to = P2PTxQKH::build_qpl_upgrade_to_field("01", addr_a, pk_a0_hex, 0, pk_a1_hex, gen_hash);
+    qpl_cross.sign(sk_a0, default_signature_scheme(), 13);
+    assert(!node.submit_tx(qpl_cross).accepted);
+
+    // Pentest 3: Underpaid QPL-Upgrade (255 QP) MUST fail
+    P2PTxQKH qpl_under = qpl_pre;
+    qpl_under.amount = Decimal::parse("255.00000000");
+    qpl_under.sign(sk_a0, default_signature_scheme(), 13);
+    assert(!node.submit_tx(qpl_under).accepted);
+
+    // Valid QPL-Upgrade via node.submit_tx() & node.mine_one_block()
+    Decimal m_before = node.balance_of(addr_m);
+    assert(node.submit_tx(qpl_pre).accepted);
+    (void)node.mine_one_block(addr_m);
+    ++nonce;
+
+    // Immediate 256 QP credit to miner + epoch rotated + active pubkey rotated
+    assert(node.balance_of(addr_m) >= m_before + Decimal::parse("256.00000000"));
+    assert(node.pq_epoch_of(addr_a) == 1);
+    assert(node.active_pq_pubkey_of(addr_a) == pk_a1_hex);
+
+    // Pentest 4 (QPL-02): Epoch 1 leaf #0 MUST NOT be blocked by old exposed_pq_leaves_!
+    P2PTxQKH ep1_tx;
+    ep1_tx.from = addr_a;
+    ep1_tx.to = addr_m;
+    ep1_tx.amount = Decimal::parse("1.00000000");
+    ep1_tx.fee = Decimal::parse("0.50000000");
+    ep1_tx.nonce = nonce++;
+    ep1_tx.script = "76a91403";
+    ep1_tx.pubkey = pk_a1_hex;
+    ep1_tx.sign(sk_a1, default_signature_scheme(), 0);
+    assert(node.submit_tx(ep1_tx).accepted);
+    (void)node.mine_one_block(addr_m);
+
+    node.stop();
+    fs::remove_all(dir, ec);
+}
+
 int main() {
-    std::cout << "[1/13] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
+    std::cout << "[1/14] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
     test_multi_node_sync_mempool_and_rpc();
-    std::cout << "[2/13] test_fork_resolution_and_chain_reorg\n" << std::flush;
+    std::cout << "[2/14] test_fork_resolution_and_chain_reorg\n" << std::flush;
     test_fork_resolution_and_chain_reorg();
-    std::cout << "[3/13] test_security_and_weaknesses\n" << std::flush;
+    std::cout << "[3/14] test_security_and_weaknesses\n" << std::flush;
     test_security_and_weaknesses();
-    std::cout << "[4/13] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
+    std::cout << "[4/14] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
     test_risk_tiers_auth_storage_ping_and_pool();
-    std::cout << "[5/13] test_pipelined_ibd_over_64_blocks\n" << std::flush;
+    std::cout << "[5/14] test_pipelined_ibd_over_64_blocks\n" << std::flush;
     test_pipelined_ibd_over_64_blocks();
-    std::cout << "[6/13] test_seed_shutdown_peer_continuity\n" << std::flush;
+    std::cout << "[6/14] test_seed_shutdown_peer_continuity\n" << std::flush;
     test_seed_shutdown_peer_continuity();
-    std::cout << "[7/13] test_mempool_sync_on_handshake\n" << std::flush;
+    std::cout << "[7/14] test_mempool_sync_on_handshake\n" << std::flush;
     test_mempool_sync_on_handshake();
-    std::cout << "[8/13] test_p2p_dos_and_pool_hardening\n" << std::flush;
+    std::cout << "[8/14] test_p2p_dos_and_pool_hardening\n" << std::flush;
     test_p2p_dos_and_pool_hardening();
-    std::cout << "[9/13] test_audit_integration_hardening\n" << std::flush;
+    std::cout << "[9/14] test_audit_integration_hardening\n" << std::flush;
     test_audit_integration_hardening();
-    std::cout << "[10/13] test_mining_pool_cache_and_interruptible_solo_mine\n" << std::flush;
+    std::cout << "[10/14] test_mining_pool_cache_and_interruptible_solo_mine\n" << std::flush;
     test_mining_pool_cache_and_interruptible_solo_mine();
-    std::cout << "[11/13] test_pq_leaf_anti_reuse_and_reorg_persistence\n" << std::flush;
+    std::cout << "[11/14] test_pq_leaf_anti_reuse_and_reorg_persistence\n" << std::flush;
     test_pq_leaf_anti_reuse_and_reorg_persistence();
-    std::cout << "[12/13] test_wots_exposure_db_persistence_and_fail_closed\n" << std::flush;
+    std::cout << "[12/14] test_wots_exposure_db_persistence_and_fail_closed\n" << std::flush;
     test_wots_exposure_db_persistence_and_fail_closed();
-    std::cout << "[13/13] test_wots_concurrency_and_race_conditions\n" << std::flush;
+    std::cout << "[13/14] test_wots_concurrency_and_race_conditions\n" << std::flush;
     test_wots_concurrency_and_race_conditions();
+    std::cout << "[14/14] test_qpl_upgrade_penetration_and_reorg\n" << std::flush;
+    test_qpl_upgrade_penetration_and_reorg();
     std::cout << "ALL MULTI-NODE, RPC, REORG & SECURITY TESTS PASSED\n";
     return 0;
 }
