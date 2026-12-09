@@ -195,6 +195,26 @@ bool QuickPayChain::is_valid_qpl_ref_txid_for_addr(const std::string& ref_txid, 
     return it->second.second == qkh_addr;
 }
 
+std::string QuickPayChain::find_available_qpl_ref_txid(const std::string& qkh_addr) const {
+    for (size_t i = blocks_.size(); i > 0; --i) {
+        const Block& b = blocks_[i - 1];
+        for (size_t j = b.p2p_txs.size(); j > 0; --j) {
+            const P2PTxQKH& tx = b.p2p_txs[j - 1];
+            if (tx.to == qkh_addr && !tx.is_qpl_upgrade()) {
+                std::string tid = tx.tx_id();
+                if (!is_qpl_ref_txid_used(tid)) return tid;
+            }
+        }
+        if (b.header.miner == qkh_addr && b.header.coinbase_amount.is_positive()) {
+            std::string cid = b.coinbase_tx_id();
+            if (!is_qpl_ref_txid_used(cid) && is_valid_qpl_ref_txid_for_addr(cid, qkh_addr)) {
+                return cid;
+            }
+        }
+    }
+    return std::string();
+}
+
 bool QuickPayChain::is_pq_pubkey_retired_or_active(const std::string& pubkey_hex) const {
     if (exec_state_.retired_pq_pubkeys.find(pubkey_hex) != exec_state_.retired_pq_pubkeys.end()) return true;
     for (const auto& kv : exec_state_.active_pq_pubkeys) {
@@ -769,6 +789,7 @@ bool QuickPayChain::apply_block_to_state(const Block& block,
         }
         if (block.header.coinbase_amount.is_positive()) {
             st.tx_parties[block.header.block_hash] = {block.header.miner, block.header.miner};
+            st.tx_parties[block.coinbase_tx_id()] = {block.header.miner, block.header.miner};
         }
 
         Decimal total_reward = block.header.coinbase_amount + total_fees;

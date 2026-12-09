@@ -2150,6 +2150,11 @@ std::string QuickPayNode::active_pq_pubkey_of(const std::string& qkh_addr) const
     return chain_.active_pq_pubkey(qkh_addr);
 }
 
+std::string QuickPayNode::find_available_qpl_ref_txid(const std::string& qkh_addr) const {
+    std::lock_guard<std::mutex> lk(state_mu_);
+    return chain_.find_available_qpl_ref_txid(qkh_addr);
+}
+
 bool QuickPayNode::is_pq_leaf_db_healthy() const {
     std::lock_guard<std::mutex> lk(state_mu_);
     return pq_leaf_db_healthy_;

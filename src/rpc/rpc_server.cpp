@@ -540,6 +540,8 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         res["pq_epoch"] = JsonValue(node_.pq_epoch_of(addr));
         std::string active_pk = node_.active_pq_pubkey_of(addr);
         if (!active_pk.empty()) res["active_pq_pubkey"] = JsonValue(active_pk);
+        std::string qpl_ref = node_.find_available_qpl_ref_txid(addr);
+        if (!qpl_ref.empty()) res["qpl_ref_txid"] = JsonValue(qpl_ref);
         JsonArray used_leaves_arr;
         for (uint32_t l : node_.used_pq_leaves_for_address(addr)) {
             used_leaves_arr.emplace_back(static_cast<uint64_t>(l));

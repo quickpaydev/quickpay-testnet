@@ -2247,7 +2247,11 @@ private:
                                          std::to_string(chain_leaves.size()) + "/128 used).");
             }
             std::string ref_txid;
-            if (ao.count("transactions") && ao.at("transactions").is_array()) {
+            if (ao.count("qpl_ref_txid") && ao.at("qpl_ref_txid").is_string()) {
+                std::string cand = ao.at("qpl_ref_txid").as_string();
+                if (cand.size() == 64) ref_txid = cand;
+            }
+            if (ref_txid.empty() && ao.count("transactions") && ao.at("transactions").is_array()) {
                 for (const auto& tv : ao.at("transactions").as_array()) {
                     const auto& to = tv.as_object();
                     int64_t confs = to.at("confirmations").as_int();

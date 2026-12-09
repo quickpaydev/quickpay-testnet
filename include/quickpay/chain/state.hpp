@@ -100,6 +100,7 @@ public:
     std::string active_pq_pubkey(const std::string& qkh_addr) const;
     bool is_qpl_ref_txid_used(const std::string& ref_txid) const;
     bool is_valid_qpl_ref_txid_for_addr(const std::string& ref_txid, const std::string& qkh_addr) const;
+    std::string find_available_qpl_ref_txid(const std::string& qkh_addr) const;
     bool is_pq_pubkey_retired_or_active(const std::string& pubkey_hex) const;
     ProtocolUpgrade active_protocol_upgrade() const;
     uint32_t active_protocol_version() const;
