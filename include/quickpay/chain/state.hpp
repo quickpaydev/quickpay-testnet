@@ -5,6 +5,7 @@
 #include "quickpay/core/network.hpp"
 #include "quickpay/crypto/crypto.hpp"
 
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <map>
@@ -75,6 +76,8 @@ public:
     int64_t block_confirmations(const std::string& block_hash) const;
     int64_t tx_confirmations(const std::string& tx_id) const;
     std::optional<P2PTxQKH> get_confirmed_tx(const std::string& tx_id) const;
+    bool is_pq_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const;
+    std::vector<uint32_t> pq_leaves_used_on_chain(const std::string& qkh_addr) const;
     size_t orphan_count() const;
 
     const std::string& network_version() const { return network_version_; }
@@ -102,6 +105,21 @@ private:
             return {hi + carry, nlo};
         }
 
+        Work128 operator+(const Work128& add) const {
+            uint64_t nlo = lo + add.lo;
+            uint64_t carry = (nlo < lo) ? 1ULL : 0ULL;
+            return {hi + add.hi + carry, nlo};
+        }
+
+        Work128 shl(unsigned bits) const {
+            if (bits >= 128) return {UINT64_MAX, UINT64_MAX};
+            if (bits == 0) return *this;
+            if (bits >= 64) {
+                return {lo << (bits - 64), 0ULL};
+            }
+            return {(hi << bits) | (lo >> (64 - bits)), lo << bits};
+        }
+
         bool operator<=(const Work128& o) const {
             return (hi < o.hi) || (hi == o.hi && lo <= o.lo);
         }
@@ -125,15 +143,17 @@ private:
     std::deque<std::string> orphan_fifo_;
     std::deque<std::string> sidechain_fifo_;
     std::unordered_map<std::string, uint64_t> tx_height_index_;
+    std::unordered_map<std::string, std::array<uint64_t, 2>> used_pq_leaves_;
     std::map<std::string, Decimal> balances_;
     std::map<std::string, uint64_t> nonces_;
     std::vector<ImmatureReward> immature_rewards_;
     std::map<uint64_t, std::string> checkpoints_;
 
-    static uint64_t block_work(const Block& b);
+    static Work128 block_work(const Block& b);
     int64_t compute_asert_diff_sec(const Block& block) const;
     uint64_t compute_anchor1_ts(const Block& block) const;
     void record_sidechain_block(const std::string& block_hash);
+    void record_block_pq_leaves(const Block& block);
 
     ValidationResult validate_context_free(const Block& block,
                                            const std::string& seg1_tlv,

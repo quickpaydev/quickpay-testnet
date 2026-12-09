@@ -12,6 +12,7 @@
 #include "quickpay/chain/merkle.hpp"
 #include "quickpay/chain/state.hpp"
 #include "quickpay/miner/miner_engine.hpp"
+#include "quickpay/node/mempool.hpp"
 #include "quickpay/storage/block_store.hpp"
 #include "quickpay/wire/tlv_wire.hpp"
 #include "quickpay/chain/transaction.hpp"
@@ -877,6 +878,124 @@ static void test_miner_midstate_and_prefix_comparison() {
     assert(!aborted.has_value());
 }
 
+static void test_adversarial_security_hardening() {
+    std::vector<uint8_t> sk_a(32, 0x61);
+    std::vector<uint8_t> pk_a = derive_pq_public_key(sk_a);
+    std::string addr_a = derive_qkh_address(pk_a, 0x78);
+
+    std::vector<uint8_t> sk_b(32, 0x62);
+    std::vector<uint8_t> pk_b = derive_pq_public_key(sk_b);
+    std::string addr_b = derive_qkh_address(pk_b, 0x78);
+
+    // 1. Canonical nonce check in QPQR TLV payload (reject leading zeros like "00")
+    P2PTxQKH qr;
+    qr.from = addr_a;
+    qr.to = addr_b;
+    qr.amount = Decimal::parse("2.00000000");
+    qr.fee = Decimal::parse("0.01000000");
+    qr.nonce = 0;
+    qr.script = P2PTxQKH::QR_MUTUAL_SCRIPT;
+    qr.pubkey = bytes_to_hex(pk_a);
+    qr.sign(sk_a, default_signature_scheme(), 0);
+    std::string body_bad = "00000020101000102.0000000002000100.010000000300034" + addr_a +
+                           "0400002000500066" + bytes_to_hex(pk_a) +
+                           "06000065152010704744" + qr.sig + "0800034" + addr_b;
+    std::string bad_qr = "QPQR-R:" + body_bad + "6300004" + hash256_hex(body_bad + "6300004").substr(0, 4);
+    bool leading_zero_rejected = false;
+    try {
+        (void)P2PTxQKH::from_qr_payload(bad_qr);
+    } catch (const std::invalid_argument&) {
+        leading_zero_rejected = true;
+    }
+    assert(leading_zero_rejected);
+
+    // 2. Mempool rejects WOTS+ leaf reuse on BOTH Payer & Recipient, including RBF on same leaf,
+    //    while allowing RBF when signed with a fresh unused leaf and keeping historical blocks valid.
+    QuickPayChain chain("02", DEFAULT_MAX_BLOCK_WEIGHT);
+    uint64_t t0 = 1764835200ULL;
+    chain.create_genesis(addr_a, Decimal::parse("100.00000000"), "0", t0);
+    for (uint64_t h = 1; h <= 6; ++h) {
+        Block b = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+        assert(chain.submit_block(b).valid);
+    }
+
+    Mempool mp(100);
+    P2PTxQKH dual = qr;
+    dual.counter_sign_recipient(sk_b, bytes_to_hex(pk_b), default_signature_scheme(), 0);
+    assert(mp.add_tx(dual, chain).accepted);
+
+    // RBF reusing leaf 0 MUST be rejected
+    P2PTxQKH rbf_reused = qr;
+    rbf_reused.fee = Decimal::parse("0.05000000");
+    rbf_reused.sign(sk_a, default_signature_scheme(), 0);
+    rbf_reused.counter_sign_recipient(sk_b, bytes_to_hex(pk_b), default_signature_scheme(), 1);
+    auto rbf_bad = mp.add_tx(rbf_reused, chain);
+    assert(!rbf_bad.accepted);
+    assert(rbf_bad.reason.find("WOTS+") != std::string::npos);
+
+    // RBF with fresh unused leaves (A=1, B=1) succeeds cleanly
+    P2PTxQKH rbf_fresh = qr;
+    rbf_fresh.fee = Decimal::parse("0.05000000");
+    rbf_fresh.sign(sk_a, default_signature_scheme(), 1);
+    rbf_fresh.counter_sign_recipient(sk_b, bytes_to_hex(pk_b), default_signature_scheme(), 1);
+    assert(mp.add_tx(rbf_fresh, chain).accepted);
+
+    // Self-transfer QR with same leaf on Payer & Recipient is rejected
+    P2PTxQKH self_qr;
+    self_qr.from = addr_a;
+    self_qr.to = addr_a;
+    self_qr.amount = Decimal::parse("1.00000000");
+    self_qr.fee = Decimal::parse("0.01000000");
+    self_qr.nonce = 1;
+    self_qr.script = P2PTxQKH::QR_MUTUAL_SCRIPT;
+    self_qr.pubkey = bytes_to_hex(pk_a);
+    self_qr.sign(sk_a, default_signature_scheme(), 2);
+    self_qr.counter_sign_recipient(sk_a, bytes_to_hex(pk_a), default_signature_scheme(), 2);
+    auto self_res = mp.add_tx(self_qr, chain);
+    assert(!self_res.accepted);
+    assert(self_res.reason.find("same WOTS+ leaf") != std::string::npos);
+
+    // Mine dual TX (A leaf 0, B leaf 0) on-chain and verify mempool rejects subsequent B spend using leaf 0
+    Block b7 = Block::mine("02", "1", 7, chain.tip().header.block_hash, t0 + 70,
+                           addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {dual});
+    assert(chain.submit_block(b7).valid);
+    assert(chain.is_pq_leaf_used(addr_a, 0));
+    assert(chain.is_pq_leaf_used(addr_b, 0));
+
+    P2PTxQKH b_reuse;
+    b_reuse.from = addr_b;
+    b_reuse.to = addr_a;
+    b_reuse.amount = Decimal::parse("0.50000000");
+    b_reuse.fee = Decimal::parse("0.01000000");
+    b_reuse.nonce = 0;
+    b_reuse.script = "76a91403";
+    b_reuse.pubkey = bytes_to_hex(pk_b);
+    b_reuse.sign(sk_b, default_signature_scheme(), 0);
+    Mempool mp2(100);
+    auto b_reuse_res = mp2.add_tx(b_reuse, chain);
+    assert(!b_reuse_res.accepted);
+    assert(b_reuse_res.reason.find("WOTS+") != std::string::npos);
+
+    // Fresh B leaf (leaf 1) is accepted
+    b_reuse.sign(sk_b, default_signature_scheme(), 1);
+    assert(mp2.add_tx(b_reuse, chain).accepted);
+
+    // 3. Consensus preserves backward compatibility with historical blocks containing leaf reuse
+    P2PTxQKH a_hist;
+    a_hist.from = addr_a;
+    a_hist.to = addr_b;
+    a_hist.amount = Decimal::parse("0.25000000");
+    a_hist.fee = Decimal::parse("0.01000000");
+    a_hist.nonce = 1;
+    a_hist.script = "76a91403";
+    a_hist.pubkey = bytes_to_hex(pk_a);
+    a_hist.sign(sk_a, default_signature_scheme(), 0);
+    Block b8 = Block::mine("02", "1", 8, chain.tip().header.block_hash, t0 + 80,
+                           addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {a_hist});
+    assert(chain.submit_block(b8).valid);
+}
+
 int main() {
     test_sha3_256_and_hash256();
     test_decimal_quantization_round_half_up();
@@ -890,6 +1009,7 @@ int main() {
     test_protocol_hardening_guards();
     test_audit_qp_remediations();
     test_miner_midstate_and_prefix_comparison();
+    test_adversarial_security_hardening();
     std::cout << "ALL QUICKPAY UNIT & ASSERT TAMPER TESTS PASSED\n";
     return 0;
 }

@@ -188,6 +188,7 @@ private:
     QuickPayChain chain_;
     Mempool mempool_;
     BlockStore store_;
+    std::unordered_map<std::string, std::unordered_map<uint32_t, std::string>> exposed_pq_leaves_;
 
     void connect_peer_async(const std::string& host, uint16_t port, bool is_seed = false);
 
@@ -235,6 +236,10 @@ private:
     void emit_log(const std::string& category, const std::string& msg) const;
     void load_from_store();
     void persist_block_unlocked(const Block& b, bool full_rewrite = false);
+    void load_exposed_pq_leaves_unlocked();
+    void save_exposed_pq_leaves_unlocked() const;
+    bool record_exposed_tx_leaves_unlocked(const P2PTxQKH& tx, bool persist = true);
+    bool is_exposed_pq_leaf_unlocked(const std::string& qkh_addr, uint32_t leaf_idx, const std::string& tx_id) const;
     void load_known_peers();
     void save_known_peers_unlocked() const;
     void record_known_peer(const std::string& ep);

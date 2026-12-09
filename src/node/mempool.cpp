@@ -45,6 +45,74 @@ uint64_t Mempool::next_nonce_for_sender(const std::string& sender, uint64_t conf
 void Mempool::clear() {
     txs_by_id_.clear();
     by_sender_nonce_.clear();
+    pending_pq_leaves_.clear();
+}
+
+namespace {
+
+std::vector<std::pair<std::string, uint32_t>> extract_tx_pq_leaves(const P2PTxQKH& tx) {
+    std::vector<std::pair<std::string, uint32_t>> out;
+    if (is_pq_pubkey_hex(tx.pubkey)) {
+        if (auto leaf = extract_pq_leaf_index(tx.sig)) {
+            out.emplace_back(tx.from, *leaf);
+        }
+    }
+    if (tx.is_qr_mutual()) {
+        const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
+            ? QuantumHashSignatureScheme::SIG_HEX_LEN
+            : 128;
+        if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
+            std::string b_pub = tx.sig.substr(a_sig_len, 66);
+            if (is_pq_pubkey_hex(b_pub)) {
+                if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
+                    out.emplace_back(tx.to, *b_leaf);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+bool Mempool::is_pending_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const {
+    if (leaf_idx >= QuantumHashSignatureScheme::LEAF_COUNT) return false;
+    auto it = pending_pq_leaves_.find(qkh_addr);
+    if (it == pending_pq_leaves_.end()) return false;
+    return (it->second[leaf_idx >> 6] & (1ULL << (leaf_idx & 63U))) != 0ULL;
+}
+
+void Mempool::mark_tx_leaves(const P2PTxQKH& tx, bool add) {
+    if (!add) {
+        rebuild_pending_pq_leaves();
+        return;
+    }
+    for (const auto& kv : extract_tx_pq_leaves(tx)) {
+        auto& bits = pending_pq_leaves_[kv.first];
+        bits[kv.second >> 6] |= (1ULL << (kv.second & 63U));
+    }
+}
+
+void Mempool::rebuild_pending_pq_leaves() {
+    pending_pq_leaves_.clear();
+    for (const auto& kv : txs_by_id_) {
+        for (const auto& lkv : extract_tx_pq_leaves(kv.second.tx)) {
+            auto& bits = pending_pq_leaves_[lkv.first];
+            bits[lkv.second >> 6] |= (1ULL << (lkv.second & 63U));
+        }
+    }
+}
+
+std::vector<uint32_t> Mempool::pending_pq_leaves_for_address(const std::string& qkh_addr) const {
+    std::vector<uint32_t> out;
+    auto it = pending_pq_leaves_.find(qkh_addr);
+    if (it == pending_pq_leaves_.end()) return out;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+        if ((it->second[i >> 6] & (1ULL << (i & 63U))) != 0ULL) {
+            out.push_back(i);
+        }
+    }
+    return out;
 }
 
 Decimal Mempool::pending_spend_for_sender(const std::string& sender) const {
@@ -58,7 +126,9 @@ Decimal Mempool::pending_spend_for_sender(const std::string& sender) const {
     return total;
 }
 
-MempoolResult Mempool::add_tx(const P2PTxQKH& tx, const QuickPayChain& chain) {
+MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
+                               const QuickPayChain& chain,
+                               const LeafConflictFn& external_leaf_used) {
     const std::string& ver = chain.network_params().version_tag;
     if (!is_valid_qkh_address_for_network(tx.from, ver) ||
         !is_valid_qkh_address_for_network(tx.to, ver)) {
@@ -94,6 +164,21 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx, const QuickPayChain& chain) {
     uint64_t confirmed_nonce = chain.nonce_of(tx.from);
     if (tx.nonce < confirmed_nonce) {
         return {false, id, "Stale transaction nonce (below confirmed nonce)"};
+    }
+
+    const auto tx_leaves = extract_tx_pq_leaves(tx);
+    if (tx_leaves.size() == 2 && tx_leaves[0].first == tx_leaves[1].first &&
+        tx_leaves[0].second == tx_leaves[1].second) {
+        return {false, id, "QPQR-R Payer and Recipient cannot reuse the same WOTS+ leaf index"};
+    }
+    for (const auto& lk : tx_leaves) {
+        if (chain.is_pq_leaf_used(lk.first, lk.second) ||
+            is_pending_leaf_used(lk.first, lk.second) ||
+            (external_leaf_used && external_leaf_used(lk.first, lk.second, id))) {
+            return {false, id,
+                    "WOTS+ one-time leaf #" + std::to_string(lk.second) +
+                        " already used/exposed; sign with a fresh unused leaf"};
+        }
     }
 
     if (max_size_ == 0) {
@@ -143,6 +228,11 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx, const QuickPayChain& chain) {
 
     txs_by_id_[id] = Entry{tx, id, w, rate};
     by_sender_nonce_[tx.from][tx.nonce] = id;
+    if (!replaced_id.empty()) {
+        rebuild_pending_pq_leaves();
+    } else {
+        mark_tx_leaves(tx, true);
+    }
     return {true, id, "OK"};
 }
 
@@ -165,6 +255,7 @@ void Mempool::evict_lowest_fee_rate() {
             by_sender_nonce_.erase(sit);
         }
     }
+    rebuild_pending_pq_leaves();
 }
 
 void Mempool::on_block_connected(const std::vector<P2PTxQKH>& mined_txs, const QuickPayChain& chain) {
@@ -199,11 +290,14 @@ void Mempool::on_block_connected(const std::vector<P2PTxQKH>& mined_txs, const Q
             ++sit;
         }
     }
+    rebuild_pending_pq_leaves();
 }
 
-void Mempool::requeue_txs(const std::vector<P2PTxQKH>& txs, const QuickPayChain& chain) {
+void Mempool::requeue_txs(const std::vector<P2PTxQKH>& txs,
+                          const QuickPayChain& chain,
+                          const LeafConflictFn& external_leaf_used) {
     for (const auto& tx : txs) {
-        add_tx(tx, chain);
+        add_tx(tx, chain, external_leaf_used);
     }
 }
 

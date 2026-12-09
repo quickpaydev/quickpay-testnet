@@ -330,8 +330,8 @@ P2PTxQKH P2PTxQKH::from_qr_payload(const std::string& qr_payload) {
         throw std::invalid_argument("Transaction amount and fee must be strict 8-decimal strings");
     }
     const std::string& nonce_str = fields.at("04");
-    if (nonce_str.empty()) {
-        throw std::invalid_argument("Empty nonce in QPQR1 TLV");
+    if (nonce_str.empty() || (nonce_str.size() > 1 && nonce_str[0] == '0')) {
+        throw std::invalid_argument("Invalid or non-canonical nonce in QPQR1 TLV");
     }
     for (char c : nonce_str) {
         if (c < '0' || c > '9') {

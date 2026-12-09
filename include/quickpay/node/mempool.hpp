@@ -4,8 +4,10 @@
 #include "quickpay/chain/transaction.hpp"
 #include "quickpay/crypto/crypto.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <string>
@@ -22,14 +24,22 @@ struct MempoolResult {
 
 class Mempool {
 public:
+    using LeafConflictFn = std::function<bool(const std::string& qkh_addr, uint32_t leaf_idx, const std::string& tx_id)>;
+
     explicit Mempool(size_t max_size = 5000,
                      const ISignatureScheme& scheme = default_signature_scheme());
 
-    MempoolResult add_tx(const P2PTxQKH& tx, const QuickPayChain& chain);
+    MempoolResult add_tx(const P2PTxQKH& tx,
+                         const QuickPayChain& chain,
+                         const LeafConflictFn& external_leaf_used = {});
 
     void on_block_connected(const std::vector<P2PTxQKH>& mined_txs, const QuickPayChain& chain);
 
-    void requeue_txs(const std::vector<P2PTxQKH>& txs, const QuickPayChain& chain);
+    void requeue_txs(const std::vector<P2PTxQKH>& txs,
+                     const QuickPayChain& chain,
+                     const LeafConflictFn& external_leaf_used = {});
+
+    std::vector<uint32_t> pending_pq_leaves_for_address(const std::string& qkh_addr) const;
 
     std::vector<P2PTxQKH> select_for_block(size_t max_tx_weight_budget,
                                            const QuickPayChain& chain) const;
@@ -57,9 +67,13 @@ private:
     std::unordered_map<std::string, Entry> txs_by_id_;
 
     std::unordered_map<std::string, std::map<uint64_t, std::string>> by_sender_nonce_;
+    std::unordered_map<std::string, std::array<uint64_t, 2>> pending_pq_leaves_;
 
     void evict_lowest_fee_rate();
     Decimal pending_spend_for_sender(const std::string& sender) const;
+    bool is_pending_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const;
+    void mark_tx_leaves(const P2PTxQKH& tx, bool add);
+    void rebuild_pending_pq_leaves();
 };
 
 }

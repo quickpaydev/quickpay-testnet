@@ -936,6 +936,23 @@ bool is_pq_pubkey_hex(const std::string& pubkey_hex) {
     return pubkey_hex.size() == 66 && pubkey_hex[0] == '0' && pubkey_hex[1] == '3' && is_valid_hex(pubkey_hex);
 }
 
+std::optional<uint32_t> extract_pq_leaf_index(const std::string& sig_hex) {
+    if (sig_hex.size() < QuantumHashSignatureScheme::SIG_HEX_LEN) {
+        return std::nullopt;
+    }
+    try {
+        std::vector<uint8_t> raw = hex_to_bytes(sig_hex.substr(0, 8));
+        if (raw.size() != 4) return std::nullopt;
+        uint32_t leaf = pq_read_le32(raw.data());
+        if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) {
+            return std::nullopt;
+        }
+        return leaf;
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
 std::string QuantumHashSignatureScheme::sign(const std::vector<uint8_t>& private_key,
                                              const std::vector<uint8_t>& message) const {
     Digest32 h = sha3_256(message);

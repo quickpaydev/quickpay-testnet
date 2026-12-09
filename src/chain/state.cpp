@@ -111,17 +111,42 @@ size_t QuickPayChain::orphan_count() const {
     return count;
 }
 
-uint64_t QuickPayChain::block_work(const Block& b) {
-    std::string padded = b.header.difficulty_prefix;
-    if (padded.size() < 12) padded.append(12 - padded.size(), 'f');
-    else if (padded.size() > 12) padded.resize(12);
-    uint64_t target48 = 0;
-    for (char c : padded) {
-        uint64_t v = (c >= '0' && c <= '9') ? static_cast<uint64_t>(c - '0')
-                                            : static_cast<uint64_t>(c - 'a' + 10);
-        target48 = (target48 << 4) | v;
+QuickPayChain::Work128 QuickPayChain::block_work(const Block& b) {
+    const std::string& p = b.header.difficulty_prefix;
+    auto parse_nibble = [](char c) -> uint64_t {
+        return (c >= '0' && c <= '9') ? static_cast<uint64_t>(c - '0')
+                                      : static_cast<uint64_t>(c - 'a' + 10);
+    };
+    if (p.size() <= 12) {
+        std::string padded = p;
+        if (padded.size() < 12) padded.append(12 - padded.size(), 'f');
+        uint64_t target48 = 0;
+        for (char c : padded) {
+            target48 = (target48 << 4) | parse_nibble(c);
+        }
+        return Work128::from_u64(std::max<uint64_t>(1ULL, (1ULL << 48) / (target48 + 1ULL)));
     }
-    return std::max<uint64_t>(1ULL, (1ULL << 48) / (target48 + 1ULL));
+
+    // Exact 256-bit numeric target scaling for difficulty prefixes > 12 hex nibbles.
+    std::string full = p;
+    if (full.size() < 64) full.append(64 - full.size(), 'f');
+    else if (full.size() > 64) full.resize(64);
+    size_t nz = 0;
+    while (nz < 64 && full[nz] == '0') ++nz;
+    if (nz >= 64) {
+        return {UINT64_MAX, UINT64_MAX};
+    }
+    const size_t start = (nz > 0) ? (nz - 1) : 0;
+    if (start > 52) {
+        return {UINT64_MAX, UINT64_MAX};
+    }
+    uint64_t win48 = 0;
+    for (size_t i = start; i < start + 12; ++i) {
+        win48 = (win48 << 4) | parse_nibble(full[i]);
+    }
+    uint64_t base_q = std::max<uint64_t>(1ULL, (1ULL << 48) / (win48 + 1ULL));
+    unsigned shift_bits = static_cast<unsigned>(start * 4ULL);
+    return Work128::from_u64(base_q).shl(shift_bits);
 }
 
 Decimal QuickPayChain::expected_block_reward(uint64_t height) const {
@@ -160,6 +185,9 @@ uint64_t QuickPayChain::compute_anchor1_ts(const Block& block) const {
 
 void QuickPayChain::record_sidechain_block(const std::string& block_hash) {
     constexpr size_t MAX_SIDECHAIN_BLOCKS = 512;
+    if (std::find(sidechain_fifo_.begin(), sidechain_fifo_.end(), block_hash) != sidechain_fifo_.end()) {
+        return;
+    }
     sidechain_fifo_.push_back(block_hash);
     while (sidechain_fifo_.size() > MAX_SIDECHAIN_BLOCKS) {
         std::string old_hash = std::move(sidechain_fifo_.front());
@@ -172,6 +200,53 @@ void QuickPayChain::record_sidechain_block(const std::string& block_hash) {
         }
         block_index_.erase(it);
     }
+}
+
+void QuickPayChain::record_block_pq_leaves(const Block& block) {
+    auto set_leaf = [&](const std::string& addr, uint32_t leaf) {
+        if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) return;
+        auto& bits = used_pq_leaves_[addr];
+        bits[leaf >> 6] |= (1ULL << (leaf & 63U));
+    };
+    for (const auto& tx : block.p2p_txs) {
+        if (is_pq_pubkey_hex(tx.pubkey)) {
+            if (auto leaf = extract_pq_leaf_index(tx.sig)) {
+                set_leaf(tx.from, *leaf);
+            }
+        }
+        if (tx.is_qr_mutual()) {
+            const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
+                ? QuantumHashSignatureScheme::SIG_HEX_LEN
+                : 128;
+            if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
+                std::string b_pub = tx.sig.substr(a_sig_len, 66);
+                if (is_pq_pubkey_hex(b_pub)) {
+                    if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
+                        set_leaf(tx.to, *b_leaf);
+                    }
+                }
+            }
+        }
+    }
+}
+
+bool QuickPayChain::is_pq_leaf_used(const std::string& qkh_addr, uint32_t leaf_idx) const {
+    if (leaf_idx >= QuantumHashSignatureScheme::LEAF_COUNT) return false;
+    auto it = used_pq_leaves_.find(qkh_addr);
+    if (it == used_pq_leaves_.end()) return false;
+    return (it->second[leaf_idx >> 6] & (1ULL << (leaf_idx & 63U))) != 0ULL;
+}
+
+std::vector<uint32_t> QuickPayChain::pq_leaves_used_on_chain(const std::string& qkh_addr) const {
+    std::vector<uint32_t> out;
+    auto it = used_pq_leaves_.find(qkh_addr);
+    if (it == used_pq_leaves_.end()) return out;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT); ++i) {
+        if ((it->second[i >> 6] & (1ULL << (i & 63U))) != 0ULL) {
+            out.push_back(i);
+        }
+    }
+    return out;
 }
 
 int64_t QuickPayChain::compute_asert_diff_sec(const Block& block) const {
@@ -316,6 +391,11 @@ ValidationResult QuickPayChain::validate_wire_block(const std::string& wire_byte
 
     ValidationResult cf = validate_context_free(block, seg1, seg2);
     if (!cf.valid) return cf;
+
+    auto cp_it = checkpoints_.find(block.header.index);
+    if (cp_it != checkpoints_.end() && cp_it->second != block.header.block_hash) {
+        return ValidationResult::fail(6, "Block hash does not match consensus checkpoint at height " + std::to_string(block.header.index));
+    }
 
     if (blocks_.empty()) {
         if (block.header.index != 0) {
@@ -535,10 +615,12 @@ bool QuickPayChain::apply_block_to_state(const Block& block,
 
 void QuickPayChain::rebuild_tx_height_index() {
     tx_height_index_.clear();
+    used_pq_leaves_.clear();
     for (size_t i = 0; i < blocks_.size(); ++i) {
         for (const auto& tx : blocks_[i].p2p_txs) {
             tx_height_index_[tx.tx_id()] = blocks_[i].header.index;
         }
+        record_block_pq_leaves(blocks_[i]);
     }
 }
 
@@ -567,6 +649,11 @@ ValidationResult QuickPayChain::submit_wire_block(const std::string& wire_bytes)
 
     ValidationResult cf = validate_context_free(block, seg1, seg2);
     if (!cf.valid) return cf;
+
+    auto cp_it = checkpoints_.find(block.header.index);
+    if (cp_it != checkpoints_.end() && cp_it->second != block.header.block_hash) {
+        return ValidationResult::fail(6, "Block hash does not match consensus checkpoint at height " + std::to_string(block.header.index));
+    }
 
     return try_connect_or_reorg(block);
 }
@@ -637,6 +724,7 @@ ValidationResult QuickPayChain::load_trusted_wire_block(const std::string& wire_
     block_index_[block.header.block_hash] = {
         block, new_work, compute_asert_diff_sec(block), compute_anchor1_ts(block)};
     blocks_.push_back(block);
+    record_block_pq_leaves(block);
     for (const auto& tx : block.p2p_txs) {
         tx_height_index_[tx.tx_id()] = block.header.index;
     }
@@ -655,6 +743,11 @@ ValidationResult QuickPayChain::submit_block(const Block& block) {
 
     ValidationResult cf = validate_context_free(block, seg1, seg2);
     if (!cf.valid) return cf;
+
+    auto cp_it = checkpoints_.find(block.header.index);
+    if (cp_it != checkpoints_.end() && cp_it->second != block.header.block_hash) {
+        return ValidationResult::fail(6, "Block hash does not match consensus checkpoint at height " + std::to_string(block.header.index));
+    }
 
     return try_connect_or_reorg(block);
 }
@@ -686,12 +779,13 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
         if (!apply_block_to_state(block, net_params_.coinbase_maturity, trial_bal, trial_nonces, trial_imm, err)) {
             return ValidationResult::fail(6, err);
         }
-        Work128 work = Work128::from_u64(block_work(block));
+        Work128 work = block_work(block);
         block_index_[block.header.block_hash] = {block, work, 0, 0};
         blocks_.push_back(block);
         balances_ = std::move(trial_bal);
         nonces_ = std::move(trial_nonces);
         immature_rewards_ = std::move(trial_imm);
+        record_block_pq_leaves(block);
         for (const auto& tx : block.p2p_txs) tx_height_index_[tx.tx_id()] = 0;
 
         ValidationResult res = ValidationResult::ok(false, {}, block.p2p_txs);
@@ -770,6 +864,7 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
         balances_ = std::move(trial_bal);
         nonces_ = std::move(trial_nonces);
         immature_rewards_ = std::move(trial_imm);
+        record_block_pq_leaves(block);
         for (const auto& tx : block.p2p_txs) tx_height_index_[tx.tx_id()] = block.header.index;
 
         ValidationResult res = ValidationResult::ok(false, {}, block.p2p_txs);
@@ -802,16 +897,6 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
     }
     std::reverse(candidate_chain.begin(), candidate_chain.end());
 
-    std::map<std::string, Decimal> trial_bal;
-    std::map<std::string, uint64_t> trial_nonces;
-    std::vector<ImmatureReward> trial_imm;
-    for (const auto& b : candidate_chain) {
-        std::string err;
-        if (!apply_block_to_state(b, net_params_.coinbase_maturity, trial_bal, trial_nonces, trial_imm, err)) {
-            return ValidationResult::fail(6, "Reorg branch state invalid: " + err);
-        }
-    }
-
     size_t common = 0;
     while (common < blocks_.size() && common < candidate_chain.size() &&
            blocks_[common].header.block_hash == candidate_chain[common].header.block_hash) {
@@ -826,6 +911,16 @@ ValidationResult QuickPayChain::try_connect_or_reorg(const Block& block) {
     for (const auto& cp : checkpoints_) {
         if (cp.first < blocks_.size() && cp.first >= common) {
             return ValidationResult::fail(6, "Reorg rejected: cannot reorganize past checkpoint at height " + std::to_string(cp.first));
+        }
+    }
+
+    std::map<std::string, Decimal> trial_bal;
+    std::map<std::string, uint64_t> trial_nonces;
+    std::vector<ImmatureReward> trial_imm;
+    for (const auto& b : candidate_chain) {
+        std::string err;
+        if (!apply_block_to_state(b, net_params_.coinbase_maturity, trial_bal, trial_nonces, trial_imm, err)) {
+            return ValidationResult::fail(6, "Reorg branch state invalid: " + err);
         }
     }
 

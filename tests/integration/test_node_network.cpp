@@ -852,27 +852,135 @@ static void test_mining_pool_cache_and_interruptible_solo_mine() {
     fs::remove_all(dir);
 }
 
+static void test_pq_leaf_anti_reuse_and_reorg_persistence() {
+    fs::path dir = fs::temp_directory_path() / "qp_test_leaf_reorg_persist";
+    fs::remove_all(dir);
+
+    std::vector<uint8_t> sk_a(32, 0x71);
+    std::vector<uint8_t> sk_b(32, 0x72);
+    auto pk_a = derive_pq_public_key(sk_a);
+    auto pk_b = derive_pq_public_key(sk_b);
+    std::string alice = derive_qkh_address(pk_a, 0x78);
+    std::string bob = derive_qkh_address(pk_b, 0x78);
+
+    NodeConfig cfg;
+    cfg.network = NetworkType::Regtest;
+    cfg.data_dir = dir.string();
+    cfg.p2p_port = 0;
+    cfg.enable_rpc = false;
+
+    uint64_t t0 = 1764835200ULL;
+    Block gen = Block::mine("02", "0", 0, std::string(64, '0'), t0,
+                            alice, Decimal::parse("100.00000000"), "0", {});
+    std::vector<Block> base_blocks;
+    std::string prev = gen.header.block_hash;
+    {
+        QuickPayNode node(cfg);
+        assert(node.submit_wire_block(gen.serialize_wire()).valid);
+        for (uint64_t h = 1; h <= 6; ++h) {
+            Block b = Block::mine("02", "0", h, prev, t0 + h * 10,
+                                  alice, Decimal::parse("100.00000000"), "0", {});
+            assert(node.submit_wire_block(b.serialize_wire()).valid);
+            base_blocks.push_back(b);
+            prev = b.header.block_hash;
+        }
+
+        // Submit TX1 (leaf 0, nonce 0) -> accepted into mempool and persisted in exposed_pq_leaves
+        P2PTxQKH tx1;
+        tx1.from = alice;
+        tx1.to = bob;
+        tx1.amount = Decimal::parse("3.00000000");
+        tx1.fee = Decimal::parse("0.01000000");
+        tx1.nonce = 0;
+        tx1.script = "76a91403";
+        tx1.pubkey = bytes_to_hex(pk_a);
+        tx1.sign(sk_a, default_signature_scheme(), 0);
+        assert(node.submit_tx(tx1).accepted);
+
+        // Second TX (nonce 1) reusing leaf 0 MUST be blocked by node/mempool
+        P2PTxQKH tx_reuse = tx1;
+        tx_reuse.nonce = 1;
+        tx_reuse.amount = Decimal::parse("4.00000000");
+        tx_reuse.sign(sk_a, default_signature_scheme(), 0);
+        auto reuse_res = node.submit_tx(tx_reuse);
+        assert(!reuse_res.accepted);
+        assert(reuse_res.reason.find("WOTS+") != std::string::npos);
+
+        // Mine B7 containing TX1, then reorg to alternate empty fork B7_alt..B8_alt dropping TX1
+        Block b7 = node.mine_one_block(alice);
+        assert(b7.p2p_txs.size() == 1);
+
+        QuickPayChain fork_helper("02", DEFAULT_MAX_BLOCK_WEIGHT);
+        assert(fork_helper.submit_wire_block(gen.serialize_wire()).valid);
+        for (const auto& bb : base_blocks) assert(fork_helper.submit_wire_block(bb.serialize_wire()).valid);
+        Block b7_alt = Block::mine("02", "0", 7, prev, t0 + 75,
+                                   bob, Decimal::parse("100.00000000"), fork_helper.expected_difficulty_prefix(), {});
+        assert(fork_helper.submit_wire_block(b7_alt.serialize_wire()).valid);
+        Block b8_alt = Block::mine("02", "0", 8, b7_alt.header.block_hash, t0 + 85,
+                                   bob, Decimal::parse("100.00000000"), fork_helper.expected_difficulty_prefix(), {});
+        assert(fork_helper.submit_wire_block(b8_alt.serialize_wire()).valid);
+
+        assert(node.submit_wire_block(b7_alt.serialize_wire()).valid);
+        auto reorg_res = node.submit_wire_block(b8_alt.serialize_wire());
+        assert(reorg_res.valid && reorg_res.reorg_occurred);
+
+        // Same-TXID tx1 was cleanly requeued; conflicting leaf 0 reuse stays blocked
+        assert(!node.submit_tx(tx_reuse).accepted);
+        node.stop();
+    }
+
+    // Restart node from disk: exposed_pq_leaves.json MUST preserve exposed leaf 0 across restarts!
+    {
+        QuickPayNode restarted(cfg);
+        restarted.start();
+        auto leaves = restarted.used_pq_leaves_for_address(alice);
+        assert(std::find(leaves.begin(), leaves.end(), 0U) != leaves.end());
+
+        P2PTxQKH tx_after_restart;
+        tx_after_restart.from = alice;
+        tx_after_restart.to = bob;
+        tx_after_restart.amount = Decimal::parse("1.50000000");
+        tx_after_restart.fee = Decimal::parse("0.01000000");
+        tx_after_restart.nonce = 0;
+        tx_after_restart.script = "76a91403";
+        tx_after_restart.pubkey = bytes_to_hex(pk_a);
+        tx_after_restart.sign(sk_a, default_signature_scheme(), 0);
+        auto r = restarted.submit_tx(tx_after_restart);
+        assert(!r.accepted);
+        assert(r.reason.find("WOTS+") != std::string::npos);
+
+        // Fresh leaf 1 succeeds cleanly
+        tx_after_restart.sign(sk_a, default_signature_scheme(), 1);
+        assert(restarted.submit_tx(tx_after_restart).accepted);
+        restarted.stop();
+    }
+
+    fs::remove_all(dir);
+}
+
 int main() {
-    std::cout << "[1/10] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
+    std::cout << "[1/11] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
     test_multi_node_sync_mempool_and_rpc();
-    std::cout << "[2/10] test_fork_resolution_and_chain_reorg\n" << std::flush;
+    std::cout << "[2/11] test_fork_resolution_and_chain_reorg\n" << std::flush;
     test_fork_resolution_and_chain_reorg();
-    std::cout << "[3/10] test_security_and_weaknesses\n" << std::flush;
+    std::cout << "[3/11] test_security_and_weaknesses\n" << std::flush;
     test_security_and_weaknesses();
-    std::cout << "[4/10] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
+    std::cout << "[4/11] test_risk_tiers_auth_storage_ping_and_pool\n" << std::flush;
     test_risk_tiers_auth_storage_ping_and_pool();
-    std::cout << "[5/10] test_pipelined_ibd_over_64_blocks\n" << std::flush;
+    std::cout << "[5/11] test_pipelined_ibd_over_64_blocks\n" << std::flush;
     test_pipelined_ibd_over_64_blocks();
-    std::cout << "[6/10] test_seed_shutdown_peer_continuity\n" << std::flush;
+    std::cout << "[6/11] test_seed_shutdown_peer_continuity\n" << std::flush;
     test_seed_shutdown_peer_continuity();
-    std::cout << "[7/10] test_mempool_sync_on_handshake\n" << std::flush;
+    std::cout << "[7/11] test_mempool_sync_on_handshake\n" << std::flush;
     test_mempool_sync_on_handshake();
-    std::cout << "[8/10] test_p2p_dos_and_pool_hardening\n" << std::flush;
+    std::cout << "[8/11] test_p2p_dos_and_pool_hardening\n" << std::flush;
     test_p2p_dos_and_pool_hardening();
-    std::cout << "[9/10] test_audit_integration_hardening\n" << std::flush;
+    std::cout << "[9/11] test_audit_integration_hardening\n" << std::flush;
     test_audit_integration_hardening();
-    std::cout << "[10/10] test_mining_pool_cache_and_interruptible_solo_mine\n" << std::flush;
+    std::cout << "[10/11] test_mining_pool_cache_and_interruptible_solo_mine\n" << std::flush;
     test_mining_pool_cache_and_interruptible_solo_mine();
+    std::cout << "[11/11] test_pq_leaf_anti_reuse_and_reorg_persistence\n" << std::flush;
+    test_pq_leaf_anti_reuse_and_reorg_persistence();
     std::cout << "ALL MULTI-NODE, RPC, REORG & SECURITY TESTS PASSED\n";
     return 0;
 }

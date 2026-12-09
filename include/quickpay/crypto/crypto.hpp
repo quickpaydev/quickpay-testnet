@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -124,6 +125,7 @@ public:
 
 std::vector<uint8_t> derive_pq_public_key(const std::vector<uint8_t>& private_key);
 bool is_pq_pubkey_hex(const std::string& pubkey_hex);
+std::optional<uint32_t> extract_pq_leaf_index(const std::string& sig_hex);
 
 const ISignatureScheme& default_signature_scheme();
 const QuantumHashSignatureScheme& quantum_signature_scheme();

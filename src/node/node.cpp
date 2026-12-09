@@ -147,6 +147,107 @@ void QuickPayNode::load_from_store() {
             throw std::runtime_error("Corrupt block store at " + h + ": " + res.reason);
         }
     }
+    load_exposed_pq_leaves_unlocked();
+}
+
+void QuickPayNode::load_exposed_pq_leaves_unlocked() {
+    if (config_.data_dir.empty()) return;
+    std::filesystem::path p = std::filesystem::path(config_.data_dir) / "exposed_pq_leaves.json";
+    if (!std::filesystem::exists(p)) return;
+    try {
+        std::ifstream ifs(p, std::ios::binary);
+        if (!ifs) return;
+        std::ostringstream oss;
+        oss << ifs.rdbuf();
+        JsonValue v = JsonValue::parse(oss.str());
+        if (!v.is_object()) return;
+        for (const auto& akv : v.as_object()) {
+            if (!akv.second.is_object()) continue;
+            for (const auto& lkv : akv.second.as_object()) {
+                try {
+                    unsigned long l = std::stoul(lkv.first);
+                    if (l < QuantumHashSignatureScheme::LEAF_COUNT && lkv.second.is_string()) {
+                        exposed_pq_leaves_[akv.first][static_cast<uint32_t>(l)] = lkv.second.as_string();
+                    }
+                } catch (...) {}
+            }
+        }
+    } catch (...) {}
+}
+
+void QuickPayNode::save_exposed_pq_leaves_unlocked() const {
+    if (config_.data_dir.empty()) return;
+    try {
+        std::filesystem::path dir(config_.data_dir);
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        std::filesystem::path out_path = dir / "exposed_pq_leaves.json";
+        std::filesystem::path tmp_path = dir / "exposed_pq_leaves.json.tmp";
+        JsonObject root;
+        for (const auto& akv : exposed_pq_leaves_) {
+            JsonObject lobj;
+            for (const auto& lkv : akv.second) {
+                lobj[std::to_string(lkv.first)] = JsonValue(lkv.second);
+            }
+            if (!lobj.empty()) {
+                root[akv.first] = JsonValue(std::move(lobj));
+            }
+        }
+        {
+            std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!ofs) return;
+            ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+        }
+        std::filesystem::rename(tmp_path, out_path, ec);
+        if (ec) {
+            std::filesystem::remove(out_path, ec);
+            std::filesystem::rename(tmp_path, out_path, ec);
+        }
+    } catch (...) {}
+}
+
+bool QuickPayNode::record_exposed_tx_leaves_unlocked(const P2PTxQKH& tx, bool persist) {
+    bool changed = false;
+    std::string id = tx.tx_id();
+    auto record_one = [&](const std::string& addr, uint32_t leaf) {
+        auto& lmap = exposed_pq_leaves_[addr];
+        if (lmap.find(leaf) == lmap.end()) {
+            lmap[leaf] = id;
+            changed = true;
+        }
+    };
+    if (is_pq_pubkey_hex(tx.pubkey)) {
+        if (auto leaf = extract_pq_leaf_index(tx.sig)) {
+            record_one(tx.from, *leaf);
+        }
+    }
+    if (tx.is_qr_mutual()) {
+        const size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
+            ? QuantumHashSignatureScheme::SIG_HEX_LEN
+            : 128;
+        if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
+            std::string b_pub = tx.sig.substr(a_sig_len, 66);
+            if (is_pq_pubkey_hex(b_pub)) {
+                if (auto b_leaf = extract_pq_leaf_index(tx.sig.substr(a_sig_len + 66))) {
+                    record_one(tx.to, *b_leaf);
+                }
+            }
+        }
+    }
+    if (changed && persist) {
+        save_exposed_pq_leaves_unlocked();
+    }
+    return changed;
+}
+
+bool QuickPayNode::is_exposed_pq_leaf_unlocked(const std::string& qkh_addr,
+                                               uint32_t leaf_idx,
+                                               const std::string& tx_id) const {
+    auto ait = exposed_pq_leaves_.find(qkh_addr);
+    if (ait == exposed_pq_leaves_.end()) return false;
+    auto lit = ait->second.find(leaf_idx);
+    if (lit == ait->second.end()) return false;
+    return lit->second != tx_id;
 }
 
 void QuickPayNode::persist_block_unlocked(const Block& b, bool full_rewrite) {
@@ -1472,7 +1573,13 @@ MempoolResult QuickPayNode::submit_tx_internal(const P2PTxQKH& tx, uint64_t sour
                 ? "Legacy non-quantum transactions and QPQR1 payloads rejected on mainnet"
                 : "Legacy non-quantum transactions and QPQR1 payloads rejected after height 10000";
         } else {
-            res = mempool_.add_tx(tx, chain_);
+            auto exposed_fn = [this](const std::string& addr, uint32_t leaf, const std::string& tid) {
+                return is_exposed_pq_leaf_unlocked(addr, leaf, tid);
+            };
+            res = mempool_.add_tx(tx, chain_, exposed_fn);
+            if (res.accepted) {
+                record_exposed_tx_leaves_unlocked(tx, true);
+            }
         }
     }
     if (!res.accepted) {
@@ -1517,7 +1624,19 @@ ValidationResult QuickPayNode::submit_wire_block_internal(const std::string& wir
             tx_cnt = tip_b.p2p_txs.size();
             method_str = tip_b.header.method;
             if (!res.disconnected_txs.empty()) {
-                mempool_.requeue_txs(res.disconnected_txs, chain_);
+                bool exposed_dirty = false;
+                for (const auto& dtx : res.disconnected_txs) {
+                    if (record_exposed_tx_leaves_unlocked(dtx, false)) {
+                        exposed_dirty = true;
+                    }
+                }
+                if (exposed_dirty) {
+                    save_exposed_pq_leaves_unlocked();
+                }
+                auto exposed_fn = [this](const std::string& addr, uint32_t leaf, const std::string& tid) {
+                    return is_exposed_pq_leaf_unlocked(addr, leaf, tid);
+                };
+                mempool_.requeue_txs(res.disconnected_txs, chain_, exposed_fn);
             }
             mempool_.on_block_connected(res.connected_txs, chain_);
             mp_size = mempool_.size();
@@ -1848,52 +1967,18 @@ std::vector<AddressTxRecord> QuickPayNode::get_address_txs(const std::string& qk
 }
 
 std::vector<uint32_t> QuickPayNode::used_pq_leaves_for_address(const std::string& qkh_addr) const {
-    auto extract_leaf = [](const std::string& sig_hex) -> int64_t {
-        if (sig_hex.size() < QuantumHashSignatureScheme::SIG_HEX_LEN) return -1;
-        try {
-            std::vector<uint8_t> raw = hex_to_bytes(sig_hex.substr(0, 8));
-            if (raw.size() != 4) return -1;
-            uint32_t leaf = static_cast<uint32_t>(raw[0]) |
-                            (static_cast<uint32_t>(raw[1]) << 8) |
-                            (static_cast<uint32_t>(raw[2]) << 16) |
-                            (static_cast<uint32_t>(raw[3]) << 24);
-            if (leaf >= QuantumHashSignatureScheme::LEAF_COUNT) return -1;
-            return static_cast<int64_t>(leaf);
-        } catch (...) {
-            return -1;
-        }
-    };
-
     std::set<uint32_t> leaves;
-    auto collect_tx = [&](const P2PTxQKH& tx) {
-        if (tx.from == qkh_addr && is_pq_pubkey_hex(tx.pubkey)) {
-            int64_t l = extract_leaf(tx.sig);
-            if (l >= 0) leaves.insert(static_cast<uint32_t>(l));
-        }
-        if (tx.to == qkh_addr && tx.is_qr_mutual()) {
-            size_t a_sig_len = is_pq_pubkey_hex(tx.pubkey)
-                ? QuantumHashSignatureScheme::SIG_HEX_LEN
-                : 128;
-            if (tx.sig.size() >= a_sig_len + 66 + QuantumHashSignatureScheme::SIG_HEX_LEN) {
-                std::string b_pub = tx.sig.substr(a_sig_len, 66);
-                if (is_pq_pubkey_hex(b_pub)) {
-                    int64_t l = extract_leaf(tx.sig.substr(a_sig_len + 66));
-                    if (l >= 0) leaves.insert(static_cast<uint32_t>(l));
-                }
-            }
-        }
-    };
-
     std::lock_guard<std::mutex> lk(state_mu_);
-    for (const auto& id : mempool_.tx_ids()) {
-        auto mp = mempool_.get(id);
-        if (mp.has_value()) collect_tx(*mp);
+    for (uint32_t l : chain_.pq_leaves_used_on_chain(qkh_addr)) {
+        leaves.insert(l);
     }
-    for (const auto& b : chain_.blocks()) {
-        for (const auto& tx : b.p2p_txs) {
-            if (tx.from == qkh_addr || tx.to == qkh_addr) {
-                collect_tx(tx);
-            }
+    for (uint32_t l : mempool_.pending_pq_leaves_for_address(qkh_addr)) {
+        leaves.insert(l);
+    }
+    auto eit = exposed_pq_leaves_.find(qkh_addr);
+    if (eit != exposed_pq_leaves_.end()) {
+        for (const auto& lkv : eit->second) {
+            leaves.insert(lkv.first);
         }
     }
     return std::vector<uint32_t>(leaves.begin(), leaves.end());
