@@ -978,15 +978,79 @@ private:
         } catch (...) {}
     }
 
+    void set_used_pq_leaves(const std::string& pubkey_hex, const std::vector<uint32_t>& leaves) const {
+        if (!is_pq_pubkey_hex(pubkey_hex)) return;
+        std::string path = leaves_file_path();
+        JsonObject root;
+        {
+            std::ifstream ifs(path, std::ios::binary);
+            if (ifs) {
+                try {
+                    std::ostringstream oss;
+                    oss << ifs.rdbuf();
+                    JsonValue v = JsonValue::parse(oss.str());
+                    if (v.is_object()) root = v.as_object();
+                } catch (...) {}
+            }
+        }
+        std::set<uint32_t> norm;
+        for (uint32_t l : leaves) {
+            norm.insert(l % static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT));
+        }
+        if (norm.empty()) {
+            root.erase(pubkey_hex);
+        } else {
+            JsonArray arr;
+            for (uint32_t l : norm) arr.emplace_back(static_cast<uint64_t>(l));
+            root[pubkey_hex] = JsonValue(std::move(arr));
+        }
+        try {
+            std::string tmp = path + ".tmp";
+            {
+                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
+                if (!ofs) return;
+                ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
+            }
+            std::error_code ec;
+            fs::rename(tmp, path, ec);
+            if (ec) {
+                fs::remove(path, ec);
+                fs::rename(tmp, path, ec);
+            }
+        } catch (...) {}
+    }
+
     void sync_used_pq_leaves_from_rpc(const std::string& addr, const std::string& pubkey_hex) {
         if (!is_pq_pubkey_hex(pubkey_hex) || addr.empty()) return;
         try {
             JsonObject p;
             p["address"] = JsonValue(addr);
-            p["limit"] = JsonValue(1);
+            p["limit"] = JsonValue(20);
             JsonValue res = rpc_call("getaddresstxs", p);
             if (!res.is_object()) return;
             const auto& obj = res.as_object();
+            const std::string on_chain_pk = (obj.count("active_pq_pubkey") && obj.at("active_pq_pubkey").is_string())
+                ? obj.at("active_pq_pubkey").as_string() : std::string();
+            const uint64_t pq_epoch = (obj.count("pq_epoch") && obj.at("pq_epoch").is_int())
+                ? static_cast<uint64_t>(obj.at("pq_epoch").as_int()) : 0ULL;
+            bool has_pending_qpl = false;
+            bool has_pending_send = false;
+            if (obj.count("transactions") && obj.at("transactions").is_array()) {
+                for (const auto& tv : obj.at("transactions").as_array()) {
+                    const auto& to = tv.as_object();
+                    const bool in_mp = (to.count("in_mempool") && to.at("in_mempool").as_bool()) ||
+                                       (to.count("confirmations") && to.at("confirmations").as_int() == 0);
+                    if (!in_mp) continue;
+                    const std::string dir = to.count("direction") ? to.at("direction").as_string() : "";
+                    if (dir == "send") has_pending_send = true;
+                    const std::string dest = to.count("to") ? to.at("to").as_string() : "";
+                    if (dest.rfind("QPL-UPGRADE:", 0) == 0) has_pending_qpl = true;
+                }
+            }
+            const bool key_matches_chain = !on_chain_pk.empty()
+                ? (on_chain_pk == pubkey_hex)
+                : (!has_pending_qpl && pq_epoch == 0);
+            if (!key_matches_chain) return;
             auto it = obj.find("used_pq_leaves");
             if (it == obj.end() || !it->second.is_array()) return;
             std::vector<uint32_t> extra;
@@ -995,7 +1059,11 @@ private:
                     extra.push_back(static_cast<uint32_t>(elem.as_int()));
                 }
             }
-            merge_used_pq_leaves(pubkey_hex, extra);
+            if (!has_pending_send) {
+                set_used_pq_leaves(pubkey_hex, extra);
+            } else {
+                merge_used_pq_leaves(pubkey_hex, extra);
+            }
         } catch (...) {}
     }
 
@@ -2370,6 +2438,7 @@ private:
                 }
             }
             save_all_wallets();
+            set_used_pq_leaves(new_pub_hex, {});
             reload_wallet_combos();
             refresh_all();
             QMessageBox::information(this, "Leaf Refill Complete",
@@ -3433,6 +3502,12 @@ private:
                 std::string active_bal;
                 std::string active_imm;
                 int64_t active_nonce = 0;
+                bool has_active_leaves = false;
+                bool active_has_pending_qpl = false;
+                bool active_has_pending_send = false;
+                uint64_t active_pq_epoch = 0;
+                std::string active_on_chain_pk;
+                std::vector<uint32_t> active_used_leaves;
                 std::vector<JsonObject> txs;
                 bool has_cc = false;
                 std::string cc_bal;
@@ -3478,9 +3553,34 @@ private:
                         snap.active_bal = ao.at("balance").as_string();
                         snap.active_imm = ao.at("immature_balance").as_string();
                         snap.active_nonce = ao.at("nonce").as_int();
+                        if (ao.count("active_pq_pubkey") && ao.at("active_pq_pubkey").is_string()) {
+                            snap.active_on_chain_pk = ao.at("active_pq_pubkey").as_string();
+                        }
+                        if (ao.count("pq_epoch") && ao.at("pq_epoch").is_int()) {
+                            snap.active_pq_epoch = static_cast<uint64_t>(ao.at("pq_epoch").as_int());
+                        }
+                        if (ao.count("used_pq_leaves") && ao.at("used_pq_leaves").is_array()) {
+                            snap.has_active_leaves = true;
+                            for (const auto& lv : ao.at("used_pq_leaves").as_array()) {
+                                if (lv.is_int() && lv.as_int() >= 0) {
+                                    snap.active_used_leaves.push_back(static_cast<uint32_t>(lv.as_int()));
+                                }
+                            }
+                        }
                         const auto& arr = ao.at("transactions").as_array();
                         snap.txs.reserve(arr.size());
-                        for (const auto& t : arr) snap.txs.push_back(t.as_object());
+                        for (const auto& t : arr) {
+                            const auto& to = t.as_object();
+                            snap.txs.push_back(to);
+                            const bool in_mp = (to.count("in_mempool") && to.at("in_mempool").as_bool()) ||
+                                               (to.count("confirmations") && to.at("confirmations").as_int() == 0);
+                            if (in_mp) {
+                                const std::string dir = to.count("direction") ? to.at("direction").as_string() : "";
+                                if (dir == "send") snap.active_has_pending_send = true;
+                                const std::string dest = to.count("to") ? to.at("to").as_string() : "";
+                                if (dest.rfind("QPL-UPGRADE:", 0) == 0) snap.active_has_pending_qpl = true;
+                            }
+                        }
                         snap.txs_updated = true;
                     } else {
                         JsonObject bp;
@@ -3574,6 +3674,18 @@ private:
                     immature_lbl_->setText(format_qp_amount(cached_immature_));
                     nonce_lbl_->setText(QString::number(snap.active_nonce));
                     const GuiWalletEntry* active_e = find_wallet_entry(active_addr);
+                    if (active_e && snap.has_active_leaves && is_pq_pubkey_hex(active_e->pubkey_hex)) {
+                        const bool key_matches_chain = !snap.active_on_chain_pk.empty()
+                            ? (snap.active_on_chain_pk == active_e->pubkey_hex)
+                            : (!snap.active_has_pending_qpl && snap.active_pq_epoch == 0);
+                        if (key_matches_chain) {
+                            if (!snap.active_has_pending_send) {
+                                set_used_pq_leaves(active_e->pubkey_hex, snap.active_used_leaves);
+                            } else {
+                                merge_used_pq_leaves(active_e->pubkey_hex, snap.active_used_leaves);
+                            }
+                        }
+                    }
                     update_leaf_gauge_label(leaf_gauge_lbl_, active_e, true);
                     if (leaf_refill_anim_) {
                         const size_t rem_l = active_e ? remaining_pq_leaves(active_e->pubkey_hex) : 128;
