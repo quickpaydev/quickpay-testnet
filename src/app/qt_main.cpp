@@ -1104,16 +1104,18 @@ private:
 
     std::string display_address_for_network(const GuiWalletEntry& e) const {
         const uint8_t target_pfx = address_prefix_byte();
-        if (!e.address.empty()) {
+        if (!e.address.empty() && e.address.rfind("Qh", 0) != 0) {
             try {
                 std::vector<uint8_t> raw = base58_decode(e.address);
-                if (raw.size() == 25) {
+                if (raw.size() == 25 &&
+                    (raw[0] == MAINNET_ADDRESS_PREFIX_BYTE ||
+                     raw[0] == TESTNET_ADDRESS_PREFIX_BYTE ||
+                     raw[0] == 0x02)) {
                     if (raw[0] == target_pfx) return e.address;
                     raw[0] = target_pfx;
                     return base58_encode(raw);
                 }
             } catch (...) {}
-            return e.address;
         }
         if (!e.pubkey_hex.empty()) {
             try {
@@ -2338,6 +2340,9 @@ private:
 
             for (auto& we : wallet_entries_) {
                 if (we.address == e->address || display_address_for_network(we) == from_net_addr) {
+                    if (we.address.rfind("Qh", 0) == 0 || we.address.empty()) {
+                        we.address = from_net_addr;
+                    }
                     we.pubkey_hex = new_pub_hex;
                     we.privkey_hex = new_priv_hex;
                     break;
