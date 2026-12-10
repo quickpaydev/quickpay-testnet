@@ -46,7 +46,7 @@ uint8_t address_prefix_byte_for_version(const std::string& tag);
 
 inline constexpr uint64_t PROTOCOL_V7_UNACTIVATED = std::numeric_limits<uint64_t>::max();
 inline constexpr uint64_t PROTOCOL_QPL_TESTNET_HEIGHT = 22450ULL;
-inline constexpr uint64_t PROTOCOL_V9_TESTNET_BLOCKTIME_HEIGHT = 25230ULL;
+inline constexpr uint64_t PROTOCOL_V9_TESTNET_BLOCKTIME_HEIGHT = 25350ULL;
 
 struct ProtocolUpgrade {
     uint32_t version = 1;

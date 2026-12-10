@@ -36,7 +36,7 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
 |---|---|---|---|
 | Address Prefix Byte | `0x3a` (`Q...`) | `0x78` (`q...`, legacy `Qh...`) | `0x78` (`q...`) |
 | Default Difficulty Floor | `"000"` (`min=3`, `max=11` nibbles) | `"00"` (`min=2`, `max=10` nibbles) | `"0"` (`min=1`, `max=3` nibbles) |
-| Target Block Time / ASERT Half-Life | `13s` / `3600s` | `10s` (`6s` at `v9`, `height >= 25230`) / `300s` | `10s` / `60s` |
+| Target Block Time / ASERT Half-Life | `13s` / `3600s` | `10s` (`6s` at `v9`, `height >= 25350`) / `300s` | `10s` / `60s` |
 | Coinbase Maturity | `280` blocks | `20` blocks | `5` blocks |
 | Default P2P / RPC Ports | `18400` / `18401` | `28400` / `28401` | `38400` / `38401` |
 
@@ -50,7 +50,7 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
 | `v6` | `11260` | Native | `ASERT Clamped Re-Anchoring` |
 | `v7` | Unactivated (`UINT64_MAX`) | Unactivated (`UINT64_MAX`) | `Cross-Network TX Replay Isolation` |
 | `v8` | `22450` | Unactivated (`UINT64_MAX`) | `QPL-Upgrade Protocol (Native Leaf Refill)` |
-| `v9` | `25230` | Native (`13s`) | `6s Target Block Time (Testnet)` |
+| `v9` | `25350` | Native (`13s`) | `6s Target Block Time (Testnet)` |
 
 ---
 
