@@ -1113,9 +1113,21 @@ static void test_v7_network_replay_isolation() {
 }
 
 static void test_qpl_upgrade_protocol() {
-    // Verify Testnet Protocol v8 activation height == 22450
+    // Verify Testnet Protocol v8 (22450) & Protocol v9 (25230 -> 6s block time) + Mainnet Option 2 params
     assert(!is_protocol_active("01", 22449, 8));
     assert(is_protocol_active("01", 22450, 8));
+    assert(!is_protocol_active("01", 25229, 9));
+    assert(is_protocol_active("01", 25230, 9));
+    {
+        auto tn = get_network_params(NetworkType::Testnet);
+        assert(target_block_time_at(tn, 25229) == 10);
+        assert(target_block_time_at(tn, 25230) == 6);
+        auto mn = get_network_params(NetworkType::Mainnet);
+        assert(mn.target_block_time_sec == 13);
+        assert(mn.default_reward == "25.00000000");
+        assert(mn.halving_interval == 5000000);
+        assert(mn.coinbase_maturity == 280);
+    }
 
     // Verify user's SHA-256 example checksum (0279be... -> d13c888c) & QPL1 payload builder/parser
     const std::string example_pk = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";

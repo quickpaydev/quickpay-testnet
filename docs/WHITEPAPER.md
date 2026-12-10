@@ -150,6 +150,7 @@ Fork selection compares 128-bit cumulative chain work (`Work128 { hi, lo }`) sum
 | `v6` | `11260` | Native | `ASERT Clamped Re-Anchoring` |
 | `v7` | Unactivated (`UINT64_MAX`) | Unactivated (`UINT64_MAX`) | `Cross-Network TX Replay Isolation` |
 | `v8` | `22450` | Unactivated (`UINT64_MAX`) | `QPL-Upgrade Protocol (Native WOTS+ Leaf Refill)` |
+| `v9` | `25230` | Native (`13s`) | `6s Target Block Time (Testnet)` |
 
 ### 6.1 Protocol v8 `QPL-Upgrade` (Native Leaf Refill & Epoch Rotation)
 

@@ -24,7 +24,7 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
   - Recipient verifies Payer's signature (supporting both Epoch-0 QKH derivation and `QPL-Upgrade` Epoch-1+ `active_pq_pubkey`), appends recipient public key and counter-signature (`a_sig || rec_pubkey || rec_sig`), and broadcasts to the network.
 - **Monetary Policy & Difficulty Adjustment:**
   - Strict 8-decimal fixed-point arithmetic (`Decimal`, `1` base unit = `0.00000001`, `ROUND_HALF_UP`).
-  - `100.00000000` initial block subsidy, halving every `1,111,111` blocks (~`222,222,200` supply cap), with minimum fee floor `100` base units per weight unit.
+  - `25.00000000` initial Mainnet block subsidy (`100.00000000` on Testnet/Regtest), halving every `5,000,000` blocks on Mainnet (`250,000,000` supply cap), with minimum fee floor `100` base units per weight unit.
   - **Protocol v6 ASERT Q16 Clamped Re-Anchoring** with branch-local `anchor1_ts`, clamping cumulative time debt to `[-((max_nib - min_nib) * 4 * half_life), 0]` and resolving forks via 128-bit cumulative work (`Work128`).
   - **Bounds, P2P & Mining Engine:** Block weight limit `DEFAULT_MAX_BLOCK_WEIGHT = 100000`, `timestamp > MTP-11` (`height >= 11`) and `<= now + 300s`, `MAX_REORG_DEPTH = 100`, FIFO-evicted orphan pool (`256` global / `8` per parent), `MAX_SIDECHAIN_BLOCKS = 512`, `GETBLKS` ancestor locator walkback + `PING`/`PONG` tip-hash tie-break sync for offline-mined forks, automatic seed reconnect, and `Sha3Midstate` (`Keccak-f[1600]` prefix caching) for CPU & CUDA PoW mining.
 
@@ -36,8 +36,8 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
 |---|---|---|---|
 | Address Prefix Byte | `0x3a` (`Q...`) | `0x78` (`q...`, legacy `Qh...`) | `0x78` (`q...`) |
 | Default Difficulty Floor | `"000"` (`min=3`, `max=11` nibbles) | `"00"` (`min=2`, `max=10` nibbles) | `"0"` (`min=1`, `max=3` nibbles) |
-| Target Block Time / ASERT Half-Life | `45s` / `3600s` | `10s` / `300s` | `10s` / `60s` |
-| Coinbase Maturity | `100` blocks | `20` blocks | `5` blocks |
+| Target Block Time / ASERT Half-Life | `13s` / `3600s` | `10s` (`6s` at `v9`, `height >= 25230`) / `300s` | `10s` / `60s` |
+| Coinbase Maturity | `280` blocks | `20` blocks | `5` blocks |
 | Default P2P / RPC Ports | `18400` / `18401` | `28400` / `28401` | `38400` / `38401` |
 
 | Protocol Version | Testnet Height | Mainnet Height | Feature Name |
@@ -50,6 +50,7 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
 | `v6` | `11260` | Native | `ASERT Clamped Re-Anchoring` |
 | `v7` | Unactivated (`UINT64_MAX`) | Unactivated (`UINT64_MAX`) | `Cross-Network TX Replay Isolation` |
 | `v8` | `22450` | Unactivated (`UINT64_MAX`) | `QPL-Upgrade Protocol (Native Leaf Refill)` |
+| `v9` | `25230` | Native (`13s`) | `6s Target Block Time (Testnet)` |
 
 ---
 

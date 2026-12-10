@@ -46,6 +46,7 @@ uint8_t address_prefix_byte_for_version(const std::string& tag);
 
 inline constexpr uint64_t PROTOCOL_V7_UNACTIVATED = std::numeric_limits<uint64_t>::max();
 inline constexpr uint64_t PROTOCOL_QPL_TESTNET_HEIGHT = 22450ULL;
+inline constexpr uint64_t PROTOCOL_V9_TESTNET_BLOCKTIME_HEIGHT = 25230ULL;
 
 struct ProtocolUpgrade {
     uint32_t version = 1;
@@ -56,6 +57,7 @@ struct ProtocolUpgrade {
 const std::vector<ProtocolUpgrade>& network_upgrades(const std::string& version_tag);
 ProtocolUpgrade active_protocol_at(const std::string& version_tag, uint64_t height);
 bool is_protocol_active(const std::string& version_tag, uint64_t height, uint32_t version);
+uint64_t target_block_time_at(const NetworkParams& params, uint64_t height);
 
 Block build_testnet_genesis_block();
 

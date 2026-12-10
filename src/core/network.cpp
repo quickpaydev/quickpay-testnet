@@ -9,7 +9,7 @@ namespace quickpay {
 NetworkParams get_network_params(NetworkType type) {
     switch (type) {
         case NetworkType::Mainnet:
-            return {NetworkType::Mainnet, "mainnet", "00", 0x3a, "000", 18400, 18401, "100.00000000", 1111111, 45, 3600, 3, 11, 100, 100};
+            return {NetworkType::Mainnet, "mainnet", "00", 0x3a, "000", 18400, 18401, "25.00000000", 5000000, 13, 3600, 3, 11, 280, 100};
         case NetworkType::Testnet:
             return {NetworkType::Testnet, "testnet", "01", 0x78, "00", 28400, 28401, "100.00000000", 1111111, 10, 300, 2, 10, 20, 100};
         case NetworkType::Regtest:
@@ -75,7 +75,8 @@ const std::vector<ProtocolUpgrade>& network_upgrades(const std::string& version_
         {5, 10000, "QP-PQ-SHA3 & QPQR-R Quantum-Only Enforcement"},
         {6, 11260, "ASERT Clamped Re-Anchoring"},
         {7, PROTOCOL_V7_UNACTIVATED, "Cross-Network TX Replay Isolation"},
-        {8, PROTOCOL_QPL_TESTNET_HEIGHT, "QPL-Upgrade Protocol"}
+        {8, PROTOCOL_QPL_TESTNET_HEIGHT, "QPL-Upgrade Protocol"},
+        {9, PROTOCOL_V9_TESTNET_BLOCKTIME_HEIGHT, "6s Target Block Time"}
     };
     static const std::vector<ProtocolUpgrade> kMainnetUpgrades = {
         {1, 0, "QKH-TLV-3S Genesis"},
@@ -118,6 +119,13 @@ bool is_protocol_active(const std::string& version_tag, uint64_t height, uint32_
         }
     }
     return false;
+}
+
+uint64_t target_block_time_at(const NetworkParams& params, uint64_t height) {
+    if (params.version_tag == "01" && is_protocol_active(params.version_tag, height, 9)) {
+        return 6ULL;
+    }
+    return params.target_block_time_sec;
 }
 
 }

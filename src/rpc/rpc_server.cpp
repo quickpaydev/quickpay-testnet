@@ -584,7 +584,7 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
         res["prune_keep_blocks"] = JsonValue(static_cast<uint64_t>(node_.config().prune_keep_blocks));
         res["rpc_port"] = JsonValue(static_cast<uint64_t>(st.rpc_port));
         res["syncing"] = JsonValue(node_.is_syncing());
-        res["target_block_time_sec"] = JsonValue(np.target_block_time_sec);
+        res["target_block_time_sec"] = JsonValue(target_block_time_at(np, st.height));
         res["user_agent"] = JsonValue(std::string("/QuickPay:1.1.0/"));
         res["version_tag"] = JsonValue(st.version_tag);
         return make_rpc_ok(id, JsonValue(std::move(res)));

@@ -360,7 +360,7 @@ int64_t QuickPayChain::compute_asert_diff_sec(const Block& block) const {
     }
 
     int64_t step = (static_cast<int64_t>(block.header.timestamp) - static_cast<int64_t>(pit->second.block.header.timestamp)) -
-                   static_cast<int64_t>(net_params_.target_block_time_sec);
+                   static_cast<int64_t>(target_block_time_at(net_params_, block.header.index));
     return std::clamp(pit->second.asert_diff_sec + step, min_diff_sec, int64_t{0});
 }
 
