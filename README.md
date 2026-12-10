@@ -13,14 +13,15 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
 - **Post-Quantum Signatures (`QP-PQ-SHA3`):**
   - Implemented in `src/crypto/crypto.cpp` as **`QuantumHashSignatureScheme`** (`quantum_signature_scheme()`, `"QP-PQ-SHA3"`): stateful **WOTS+ (`w = 16`, `67` chains, `15` steps)** combined with a **7-level SHA3-256 Merkle tree** (`128` one-time leaves per `0x03`-prefixed 33-byte root public key; `4744`-hex-char signatures; script `76a91403` for standard spends, `515201` for `QPQR-R:` mutual settlement).
   - Active across all `0x03` wallet addresses (`quickpay_qt`, `quickpay_wallet`, `quickpay-mobile`), dispatched by `P2PTxQKH`, and strictly enforced on **Mainnet** (from Genesis `0`) and **Testnet** (`Protocol v4/v5+`, `height >= 10000`) via `is_full_pq_signed()`.
-  - Non-nonce `NextUnusedLeaf` allocation synced against mempool + confirmed `used_pq_leaves`, atomic `.tmp` -> rename `.leaves.json` updates, and strict out-of-bounds rejection (`leaf_idx >= 128` throws `std::out_of_range`).
+  - Non-nonce `NextUnusedLeaf` allocation synced against mempool + confirmed `used_pq_leaves`, atomic `.tmp` -> rename `.leaves.json` updates, fail-closed `exposed_pq_leaves.json` exposure tracking across restarts/reorgs, and strict out-of-bounds rejection (`leaf_idx >= 128` throws `std::out_of_range`).
+  - **Protocol v8 `QPL-Upgrade` (Native WOTS+ Leaf Refill & Epoch Rotation):** Activated on Testnet at `height >= 22450`. Once an address consumes `>= 10%` (`13/128`) of its leaves, it may submit a `QPL-UPGRADE:QPL1...` transaction paying `256.00000000` QP directly to the block miner as an immediate spendable credit, binding a valid incoming/coinbase `ref_txid` and rotating `pq_epoch` + `active_pq_pubkey` while preserving the original QKH address and burning any remaining old-epoch leaves (resetting to `128/128` fresh leaves).
   - **Legacy Compatibility Note:** `Ed25519SignatureScheme` (`"QP-Ed25519-SHA3"`, `0x02`, also returned by `default_signature_scheme()` for backwards v1/v2 API compatibility) and `PrototypeHashSignatureScheme` remain in `src/crypto/crypto.cpp` **strictly to verify historical pre-v5 Testnet blocks (`height < 10000`)** and reject trivial small-order encodings (`01 00..00`, `00..00`).
 - **Addresses (`QKH`):**
   - Derived via `Base58Check(version_byte || RIPEMD-160(d2) || d2[0..3])` where `d2 = BLAKE2s-256(BLAKE2s-256(pubkey_bytes))`.
   - Version bytes: `0x3a` on **Mainnet** (`Q...`), `0x78` on **Testnet / Regtest** (`q...`). Legacy `Qh...` checksum format is validated for historical Testnet genesis compatibility.
-- **Two-Party Mutual QR-Pay (`QPQR-R:` / `QPQR-R:B`):**
-  - Payer signs TX (`script = "515201"`) to generate a `QPQR-R:` TLV payload (or compact Base45 binary `QPQR-R:B...` barcode encoded in QR Alphanumeric mode for post-quantum sizes).
-  - Recipient verifies Payer's signature, appends recipient public key and counter-signature (`a_sig || rec_pubkey || rec_sig`), and broadcasts to the network.
+- **Two-Party Mutual QR-Pay (`QPQR-R:` / `QPQR-R:B` / `QPQR-F:`):**
+  - Payer signs TX (`script = "515201"`) to generate a `QPQR-R:` TLV payload (or compact Base45 binary `QPQR-R:B...` barcode encoded in QR Alphanumeric mode for post-quantum sizes, and optional `QPQR-F:<idx>/<total>/<crc4>:<chunk>` low-density Fast Scan animated frames for rapid mobile camera capture).
+  - Recipient verifies Payer's signature (supporting both Epoch-0 QKH derivation and `QPL-Upgrade` Epoch-1+ `active_pq_pubkey`), appends recipient public key and counter-signature (`a_sig || rec_pubkey || rec_sig`), and broadcasts to the network.
 - **Monetary Policy & Difficulty Adjustment:**
   - Strict 8-decimal fixed-point arithmetic (`Decimal`, `1` base unit = `0.00000001`, `ROUND_HALF_UP`).
   - `100.00000000` initial block subsidy, halving every `1,111,111` blocks (~`222,222,200` supply cap), with minimum fee floor `100` base units per weight unit.
@@ -47,6 +48,8 @@ QuickPay Chain is a post-quantum peer-to-peer payment blockchain written in C++2
 | `v4` | `9500` | `0` | `QP-PQ-SHA3 Quantum Resistance` |
 | `v5` | `10000` | `0` | `QP-PQ-SHA3 & QPQR-R Quantum-Only Enforcement` |
 | `v6` | `11260` | Native | `ASERT Clamped Re-Anchoring` |
+| `v7` | Unactivated (`UINT64_MAX`) | Unactivated (`UINT64_MAX`) | `Cross-Network TX Replay Isolation` |
+| `v8` | `22450` | Unactivated (`UINT64_MAX`) | `QPL-Upgrade Protocol (Native Leaf Refill)` |
 
 ---
 
@@ -59,7 +62,7 @@ quickpay-chain/
 ├── deploy/
 ├── docs/
 │   ├── README.md                       # Architecture & module specification
-│   ├── WHITEPAPER.md                   # Protocol v6 whitepaper (Markdown)
+│   ├── WHITEPAPER.md                   # Protocol v8 whitepaper (Markdown)
 │   ├── whitepaper.html                 # Printable HTML whitepaper
 │   ├── QuickPay_Chain_Whitepaper.pdf   # Rendered PDF whitepaper
 │   └── qips/QIP-TEMPLATE.md

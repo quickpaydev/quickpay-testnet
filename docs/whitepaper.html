@@ -136,7 +136,7 @@
 
 <header>
   <h1 class="title">QuickPay Chain: A Post-Quantum Peer-to-Peer Payment Protocol via Hybrid TLV–JSON Framing, Stateful WOTS+ Signatures, and Double-SHA3 Proof-of-Work</h1>
-  <div class="meta">Protocol v6 Specification (QKH-TLV-3S &middot; QP-PQ-SHA3 &middot; QPQR-R &middot; ASERT Clamped Re-Anchoring) &mdash; December 2026</div>
+  <div class="meta">Protocol v8 Specification (QKH-TLV-3S &middot; QP-PQ-SHA3 &middot; QPQR-R &middot; ASERT Clamped Re-Anchoring &middot; QPL-Upgrade) &mdash; December 2026</div>
 </header>
 
 <div class="abstract">
@@ -291,15 +291,25 @@
     <tr><td><code>v4</code></td><td><code>9500</code></td><td><code>0</code></td><td><code>QP-PQ-SHA3 Quantum Resistance</code></td></tr>
     <tr><td><code>v5</code></td><td><code>10000</code></td><td><code>0</code></td><td><code>QP-PQ-SHA3 &amp; QPQR-R Quantum-Only Enforcement</code></td></tr>
     <tr><td><code>v6</code></td><td><code>11260</code></td><td>Native</td><td><code>ASERT Clamped Re-Anchoring</code></td></tr>
+    <tr><td><code>v7</code></td><td>Unactivated</td><td>Unactivated</td><td><code>Cross-Network TX Replay Isolation</code></td></tr>
+    <tr><td><code>v8</code></td><td><code>22450</code></td><td>Unactivated</td><td><code>QPL-Upgrade Protocol (Native WOTS+ Leaf Refill)</code></td></tr>
   </tbody>
 </table>
+
+<h3>6.1 Protocol v8 QPL-Upgrade &amp; QR Fast Scan</h3>
+<p>
+  <strong>QPL-Upgrade (Testnet height <code>22450+</code>):</strong> Once an address has used &ge;10% (<code>13/128</code>) of its WOTS+ leaves, it can submit a <code>QPL-UPGRADE:QPL1...</code> transaction paying <code>256.00000000</code> QP directly to the block miner as an immediate spendable credit (referencing an unused incoming/coinbase <code>ref_txid</code>). Upon inclusion, <code>pq_epoch</code> increments, <code>active_pq_pubkey</code> rotates while preserving the QKH address, and any remaining old-epoch leaves are burned (resetting to <code>128/128</code> fresh leaves).
+</p>
+<p>
+  <strong>QPQR-R Epoch-1+ &amp; QPQR-F Fast Scan:</strong> Mutual <code>QPQR-R</code> (<code>script = "515201"</code>) supports both Epoch-0 QKH derivation and upgraded Epoch-1+ <code>active_pq_pubkey</code> verification. For rapid mobile scanning, wallets also support <code>QPQR-F:&lt;idx&gt;/&lt;total&gt;/&lt;crc4&gt;:&lt;chunk&gt;</code> low-density multi-frame QR transport alongside integer-scaled static QR rendering.
+</p>
 
 <h2>References</h2>
 <div class="ref">[1] National Institute of Standards and Technology (NIST), <em>SHA-3 Standard (FIPS PUB 202)</em>, 2015.</div>
 <div class="ref">[2] A. H&uuml;lsing et al., <em>XMSS &amp; WOTS+</em> (RFC 8391), 2018.</div>
 <div class="ref">[3] Bitcoin Cash Research, <em>ASERT Difficulty Adjustment Algorithm</em>, 2020.</div>
 <div class="ref">[4] Bank Indonesia &amp; ASPI, <em>QRIS National Standard TLV Specification</em>, 2019.</div>
-<div class="ref">[5] QuickPay Chain Protocol v6 Codebase (<code>quickpay-chain</code>, <code>quickpay-mobile</code>, <code>quickpay-explorer</code>), 2026.</div>
+<div class="ref">[5] QuickPay Chain Protocol v8 Codebase (<code>quickpay-chain</code>, <code>quickpay-mobile</code>, <code>quickpay-explorer</code>), 2026.</div>
 
 </body>
 </html>

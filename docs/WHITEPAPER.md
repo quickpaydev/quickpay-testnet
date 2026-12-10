@@ -1,6 +1,6 @@
 # QuickPay Chain: A Post-Quantum Peer-to-Peer Payment Protocol via Hybrid TLV–JSON Framing, Stateful WOTS+ Signatures, and Double-SHA3 Proof-of-Work
 
-**Protocol Revision:** Protocol v6 (`QKH-TLV-3S`, `QP-PQ-SHA3`, `QPQR-R`, `ASERT Clamped Re-Anchoring`)  
+**Protocol Revision:** Protocol v8 (`QKH-TLV-3S`, `QP-PQ-SHA3`, `QPQR-R`, `ASERT Clamped Re-Anchoring`, `QPL-Upgrade`)  
 **Implementation:** QuickPay Chain (`C++20`, Qt 6 Desktop Wallet, Flutter Mobile Wallet)  
 **Date:** December 2026
 
@@ -70,7 +70,7 @@ Every transaction (`P2PTxQKH`) serializes canonically using sorted JSON keys (`a
 - **Standard Spend:** `script = "76a91403"` (`QP-PQ-SHA3`), carrying a single 4744-hex-char signature.
 - **Two-Party Mutual QR-Pay (`script = "515201"`):**
   1. **Payer** signs the 7-field intent with an unused PQ leaf (`sig_A`, `4744` hex chars) and emits a TLV barcode payload (`QPQR-R:<body_tlv>6300004<crc4>`, where `crc4` is the first 4 lowercase hex chars of `QP-Hash256(body || "6300004")`).
-  2. **Visual QR Compression (`QPQR-R:B`):** Because a `QP-PQ-SHA3` payload exceeds QR byte-mode Version 40 capacity (`23,648` bits), mobile/QR encoders serialize compact binary (`0x01 || len-prefixed fields || sig_bytes || 4B hash`), encode via **Base45**, and write prefix `QPQR-R:B` in **QR Alphanumeric mode** (`5.5` bits/char), fitting comfortably inside Version 38–40 EC Level `L` (`<= 4,296` chars).
+  2. **Visual QR Compression (`QPQR-R:B` & `QPQR-F` Fast Scan):** Because a `QP-PQ-SHA3` payload exceeds QR byte-mode Version 40 capacity (`23,648` bits), mobile/QR encoders serialize compact binary (`0x01 || len-prefixed fields || sig_bytes || 4B hash`), encode via **Base45**, and write prefix `QPQR-R:B` in **QR Alphanumeric mode** (`5.5` bits/char) inside Version 38–40 EC Level `L` (`<= 4,296` chars). For rapid mobile camera scanning, clients also support **`QPQR-F:<idx>/<total>/<crc4>:<chunk>`** low-density multi-frame QR transport (`61×61` Version 11 frames) and integer-scaled static QR rendering, reassembling and verifying the full `QPQR-R:B` payload offline. Recipient counter-signing (`script = "515201"`) supports both Epoch-0 QKH derivation and `QPL-Upgrade` Epoch-1+ `active_pq_pubkey` verification.
   3. **Recipient** scans and verifies `sig_A` and `from == Address(pubkey)`, selects an unused Recipient PQ leaf, computes `a_tx_id = QP-Hash256(tx_a.canonical_json())` (where `tx_a` carries `sig = sig_A`), signs the 64-byte ASCII hex `a_tx_id` (`sig_B`), sets `sig = sig_A || rec_pubkey_hex || sig_B` (`4744 + 66 + 4744 = 9554` hex chars), and broadcasts via `sendrawtransaction`.
 
 ---
@@ -148,13 +148,27 @@ Fork selection compares 128-bit cumulative chain work (`Work128 { hi, lo }`) sum
 | `v4` | `9500` | `0` | `QP-PQ-SHA3 Quantum Resistance` |
 | `v5` | `10000` | `0` | `QP-PQ-SHA3 & QPQR-R Quantum-Only Enforcement` |
 | `v6` | `11260` | Native | `ASERT Clamped Re-Anchoring` |
+| `v7` | Unactivated (`UINT64_MAX`) | Unactivated (`UINT64_MAX`) | `Cross-Network TX Replay Isolation` |
+| `v8` | `22450` | Unactivated (`UINT64_MAX`) | `QPL-Upgrade Protocol (Native WOTS+ Leaf Refill)` |
+
+### 6.1 Protocol v8 `QPL-Upgrade` (Native Leaf Refill & Epoch Rotation)
+
+To prevent permanent fund lockup when a `QP-PQ-SHA3` address approaches its 128-leaf WOTS+ limit without changing its QKH address:
+- **Eligibility & Threshold:** Active on Testnet at `height >= 22450`. An account must have consumed at least `10%` (`13/128`) of its current-epoch leaves before invoking `QPL-Upgrade`.
+- **Payload & Fee Structure:** The account submits a canonical `QPL-UPGRADE:QPL1.<domain_hash>.<addr_chk8>.<cost_hash>.<epoch>.<new_pk_hex>.<ref_txid>.<proof>` transaction paying `256.00000000` QP (separate from standard weight fees), referencing an unspent incoming/coinbase `ref_txid` belonging to that address.
+- **Immediate Miner Credit & Leaf Reset:** The `256` QP payment is credited directly to the block miner's spendable balance (without minting new coins), `pq_epoch` increments, `active_pq_pubkey` rotates to `new_pk_hex` while preserving the QKH address, and any remaining old-epoch leaves are burned (`128/128` fresh leaves available in the new epoch).
+
+### 6.2 WOTS+ Persistence & Replay Isolation
+
+- **Fail-Closed Exposure Persistence:** Nodes track exposed/pending WOTS+ leaves across restarts, P2P admissions, RBF, and reorganizations in `exposed_pq_leaves.json` with atomic write-and-replace and fail-closed corruption detection.
+- **Protocol v7 Replay Isolation:** Versioned cross-network signing/verification binding (`Mainnet` / `Testnet` / `Regtest`) is implemented behind an explicit unactivated `v7` boundary so historical v6 blocks and transactions remain 100% verifiable.
 
 ---
 
 ## 7. Wallet Custody & Client Ecosystem
 
 - **Desktop & CLI Wallets (`quickpay_qt`, `quickpay_wallet`):** Generate exclusively `0x03` `QP-PQ-SHA3` accounts, encrypt keys at rest using Qt-compatible v2 encryption (`QP-SHA3-512-100K`, `100,000` KDF rounds + stream cipher + MAC) with `0600` POSIX file permissions, and consume `QUICKPAY_RPC_TOKEN` / `QUICKPAY_WALLET_PASSPHRASE` environment variables.
-- **Mobile Wallet (`quickpay-mobile`):** Implements identical cryptography in pure-Dart 32-bit split-lane `Keccak-f[1600]`, runs key derivation and WOTS+ signing/counter-signing in background isolates (`Isolate.run`), synchronizes `used_pq_leaves`, and generates scannable Version 40 Alphanumeric `QPQR-R:B` barcodes.
+- **Mobile Wallet (`quickpay-mobile`):** Implements identical cryptography in pure-Dart 32-bit split-lane `Keccak-f[1600]`, runs key derivation and WOTS+ signing/counter-signing in background isolates (`Isolate.run`), synchronizes `used_pq_leaves` and `QPL-Upgrade` epochs, and generates both `QPQR-F` Fast Scan multi-frame QR sequences and Version 40 Alphanumeric `QPQR-R:B` barcodes.
 - **Mining Engine & Pool (`miner_engine`, `cuda_miner_kernel.cu`, `MiningPool`):** CPU and CUDA miners cache the constant header `Keccak-f[1600]` prefix state (`Sha3Midstate` via `sha3_256_init_prefix` / `hash256_from_midstate`) to eliminate per-nonce buffer reallocation, support interruptible node mining on tip arrival, and pair with Public and token-gated Private pools assigning bounded non-overlapping nonce leases (`MAX_ACTIVE_LEASES = 2048` per height) at share difficulty.
 
 ---
@@ -165,4 +179,4 @@ Fork selection compares 128-bit cumulative chain work (`Work128 { hi, lo }`) sum
 2. A. Hülsing et al., *XMSS: eXtended Merkle Signature Scheme & WOTS+* (RFC 8391), 2018.
 3. J. H. Harding / Bitcoin Cash ASERT Specification, *Absolutely Scheduled Exponentially Weighted Targeting (ASERT)*, 2020.
 4. Bank Indonesia & ASPI, *Quick Response Code Indonesian Standard (QRIS) TLV Specification*, 2019.
-5. QuickPay Chain Protocol v6 Reference Implementation (`quickpay-chain`, `quickpay-mobile`, `quickpay-explorer`), 2026.
+5. QuickPay Chain Protocol v8 Reference Implementation (`quickpay-chain`, `quickpay-mobile`, `quickpay-explorer`), 2026.
