@@ -5,6 +5,29 @@
 
 namespace quickpay {
 
+namespace {
+
+// Fast field extractor for already-verified mempool QPL-Upgrade payloads (avoids re-hashing).
+bool extract_qpl_fields_fast(const std::string& to_field,
+                             std::string& out_new_pk,
+                             std::string& out_ref_txid) {
+    const std::string pfx = std::string(P2PTxQKH::QPL_UPGRADE_TO_PREFIX) + "QPL1.";
+    if (to_field.rfind(pfx, 0) != 0) return false;
+    // Dot-separated fields after prefix: [0]=TAG_UPGRADE, [1]=chk8, [2]=TAG_256, [3]=epoch, [4]=new_pk, [5]=ref_txid, [6]=bind
+    size_t pos = pfx.size();
+    for (int idx = 0; idx < 7; ++idx) {
+        size_t dot = to_field.find('.', pos);
+        if (idx < 6 && dot == std::string::npos) return false;
+        size_t end = (dot == std::string::npos) ? to_field.size() : dot;
+        if (idx == 4) out_new_pk.assign(to_field, pos, end - pos);
+        else if (idx == 5) out_ref_txid.assign(to_field, pos, end - pos);
+        pos = end + 1;
+    }
+    return !out_new_pk.empty() && !out_ref_txid.empty();
+}
+
+} // namespace
+
 Mempool::Mempool(size_t max_size, const ISignatureScheme& scheme)
     : max_size_(max_size), scheme_(scheme) {}
 
@@ -169,27 +192,51 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
         if (chain.is_pq_pubkey_retired_or_active(qpl.new_pubkey_hex)) {
             return {false, "", "QPL-Upgrade new_pubkey already used or retired"};
         }
+        // Reject placing a QPL-Upgrade ahead of higher-nonce pending TXs signed by the old epoch key.
+        {
+            auto sit = by_sender_nonce_.find(tx.from);
+            if (sit != by_sender_nonce_.end()) {
+                for (const auto& nkv : sit->second) {
+                    if (nkv.first > tx.nonce) {
+                        return {false, "", "Cannot queue QPL-Upgrade ahead of higher-nonce pending transactions"};
+                    }
+                }
+            }
+        }
+        std::string enew_pk;
+        std::string eref_txid;
         for (const auto& kv : txs_by_id_) {
             const P2PTxQKH& existing = kv.second.tx;
             if (!existing.is_qpl_upgrade()) continue;
             if (existing.from == tx.from && existing.nonce != tx.nonce) {
                 return {false, "", "Pending QPL-Upgrade already in mempool for this address"};
             }
-            QplUpgradePayload eqpl;
-            std::string eqerr;
-            if (P2PTxQKH::parse_and_verify_qpl_upgrade(existing.to, ver, existing.from, existing.pubkey, eqpl, eqerr)) {
+            if (extract_qpl_fields_fast(existing.to, enew_pk, eref_txid)) {
                 if (existing.nonce != tx.nonce || existing.from != tx.from) {
-                    if (eqpl.ref_txid == qpl.ref_txid) {
+                    if (eref_txid == qpl.ref_txid) {
                         return {false, "", "QPL-Upgrade reference txid already pending in mempool"};
                     }
-                    if (eqpl.new_pubkey_hex == qpl.new_pubkey_hex) {
+                    if (enew_pk == qpl.new_pubkey_hex) {
                         return {false, "", "QPL-Upgrade new_pubkey already pending in mempool"};
                     }
                 }
             }
         }
-    } else if (!is_valid_qkh_address_for_network(tx.to, ver)) {
-        return {false, "", "Invalid QKH address"};
+    } else {
+        if (!is_valid_qkh_address_for_network(tx.to, ver)) {
+            return {false, "", "Invalid QKH address"};
+        }
+        auto sit = by_sender_nonce_.find(tx.from);
+        if (sit != by_sender_nonce_.end()) {
+            for (const auto& nkv : sit->second) {
+                if (nkv.first < tx.nonce) {
+                    const Entry& prev = txs_by_id_.at(nkv.second);
+                    if (prev.tx.is_qpl_upgrade() && prev.tx.pubkey == tx.pubkey) {
+                        return {false, "", "Cannot queue transaction after pending QPL-Upgrade under retiring epoch key"};
+                    }
+                }
+            }
+        }
     }
     if (!tx.amount.is_positive()) {
         return {false, "", "Transaction amount must be > 0"};
@@ -361,8 +408,16 @@ void Mempool::on_block_connected(const std::vector<P2PTxQKH>& mined_txs, const Q
 
     for (auto sit = by_sender_nonce_.begin(); sit != by_sender_nonce_.end();) {
         uint64_t confirmed = chain.nonce_of(sit->first);
+        std::string active_pk = chain.active_pq_pubkey(sit->first);
         for (auto nit = sit->second.begin(); nit != sit->second.end();) {
-            if (nit->first < confirmed) {
+            bool stale_epoch = false;
+            if (!active_pk.empty()) {
+                auto tid_it = txs_by_id_.find(nit->second);
+                if (tid_it != txs_by_id_.end() && tid_it->second.tx.pubkey != active_pk) {
+                    stale_epoch = true;
+                }
+            }
+            if (nit->first < confirmed || stale_epoch) {
                 txs_by_id_.erase(nit->second);
                 nit = sit->second.erase(nit);
             } else {

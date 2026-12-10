@@ -1205,12 +1205,43 @@ static void test_qpl_upgrade_protocol() {
     qpl_bad_ref.sign(sk_a0, default_signature_scheme(), 13);
     assert(!mp.add_tx(qpl_bad_ref, chain).accepted);
 
+    // QPL-PK-01: Upgrading to a pubkey belonging to an existing Epoch-0 account (addr_miner) MUST be rejected
+    P2PTxQKH qpl_hijack = qpl_early;
+    qpl_hijack.to = P2PTxQKH::build_qpl_upgrade_to_field("02", addr_a, pk_a0_hex, 0, bytes_to_hex(pk_m), ref_txid);
+    qpl_hijack.nonce = nonce;
+    qpl_hijack.sign(sk_a0, default_signature_scheme(), 13);
+    assert(!mp.add_tx(qpl_hijack, chain).accepted);
+    Block b_hijack = Block::mine("02", "1", h, chain.tip().header.block_hash, t0 + h * 10,
+                                 addr_miner, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {qpl_hijack});
+    assert(!chain.submit_block(b_hijack).valid);
+
     // Valid QPL-Upgrade using confirmed ref_txid, 13/128 used, paying 256 QP immediately to miner
     P2PTxQKH qpl_ok = qpl_early;
     qpl_ok.to = P2PTxQKH::build_qpl_upgrade_to_field("02", addr_a, pk_a0_hex, 0, pk_a1_hex, ref_txid);
     qpl_ok.nonce = nonce++;
     qpl_ok.sign(sk_a0, default_signature_scheme(), 13);
     assert(mp.add_tx(qpl_ok, chain).accepted);
+
+    // MEMPOOL-QPL-01: Queuing a post-QPL TX (nonce+1) signed by retiring key pk_a0 MUST be rejected
+    P2PTxQKH post_qpl_poison;
+    post_qpl_poison.from = addr_a;
+    post_qpl_poison.to = addr_miner;
+    post_qpl_poison.amount = Decimal::parse("1.00000000");
+    post_qpl_poison.fee = Decimal::parse("0.01000000");
+    post_qpl_poison.nonce = nonce;
+    post_qpl_poison.script = "76a91403";
+    post_qpl_poison.pubkey = pk_a0_hex;
+    post_qpl_poison.sign(sk_a0, default_signature_scheme(), 14);
+    assert(!mp.add_tx(post_qpl_poison, chain).accepted);
+
+    // Also verify out-of-order QPL-Upgrade cannot be placed ahead of a higher-nonce pending TX
+    {
+        Mempool mp_ooo(100);
+        P2PTxQKH hi_tx = post_qpl_poison;
+        hi_tx.nonce = qpl_ok.nonce + 1;
+        assert(mp_ooo.add_tx(hi_tx, chain).accepted);
+        assert(!mp_ooo.add_tx(qpl_ok, chain).accepted);
+    }
 
     Decimal miner_bal_before = chain.balance_of(addr_miner);
     Block b_up = Block::mine("02", "1", h, chain.tip().header.block_hash, t0 + h * 10,

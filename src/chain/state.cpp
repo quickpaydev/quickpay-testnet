@@ -220,6 +220,16 @@ bool QuickPayChain::is_pq_pubkey_retired_or_active(const std::string& pubkey_hex
     for (const auto& kv : exec_state_.active_pq_pubkeys) {
         if (kv.second == pubkey_hex) return true;
     }
+    try {
+        std::string derived = derive_qkh_address_for_network(hex_to_bytes(pubkey_hex), network_version_);
+        if (exec_state_.nonces.count(derived) || exec_state_.used_pq_leaves.count(derived) ||
+            exec_state_.balances.count(derived) || exec_state_.active_pq_pubkeys.count(derived) ||
+            exec_state_.pq_epochs.count(derived)) {
+            return true;
+        }
+    } catch (...) {
+        return true;
+    }
     return false;
 }
 
@@ -738,8 +748,16 @@ bool QuickPayChain::apply_block_to_state(const Block& block,
                         }
                     }
                 }
+                if (!pk_in_use) {
+                    std::string derived = derive_qkh_address_for_network(hex_to_bytes(qpl.new_pubkey_hex), network_version);
+                    if (derived == tx.from || st.nonces.count(derived) || st.used_pq_leaves.count(derived) ||
+                        st.balances.count(derived) || st.active_pq_pubkeys.count(derived) ||
+                        st.pq_epochs.count(derived)) {
+                        pk_in_use = true;
+                    }
+                }
                 if (pk_in_use) {
-                    err = "QPL-Upgrade new_pubkey already used or retired";
+                    err = "QPL-Upgrade new_pubkey already used, retired, or belongs to an existing account";
                     return false;
                 }
 
