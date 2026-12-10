@@ -1876,11 +1876,32 @@ private:
             auto pub = (key_type_choice == QMessageBox::Yes)
                            ? derive_pq_public_key(priv)
                            : gui_derive_pubkey(priv);
+            std::string pub_hex = bytes_to_hex(pub);
             std::string addr = derive_qkh_address(pub, address_prefix_byte());
-            if (!find_wallet_entry(addr)) {
-                wallet_entries_.push_back({lbl.trimmed().toStdString(), addr, bytes_to_hex(pub), bytes_to_hex(priv)});
-                save_all_wallets();
+            try {
+                JsonObject gp;
+                gp["pubkey"] = JsonValue(pub_hex);
+                gp["limit"] = JsonValue(1);
+                JsonObject gr = rpc_call("getaddressbypubkey", gp).as_object();
+                if (gr.count("address") && gr.at("address").is_string() && !gr.at("address").as_string().empty()) {
+                    addr = gr.at("address").as_string();
+                }
+            } catch (...) {}
+            bool updated_existing = false;
+            for (auto& we : wallet_entries_) {
+                if (we.address == addr || display_address_for_network(we) == addr) {
+                    we.address = addr;
+                    we.pubkey_hex = pub_hex;
+                    we.privkey_hex = bytes_to_hex(priv);
+                    if (!lbl.trimmed().isEmpty()) we.label = lbl.trimmed().toStdString();
+                    updated_existing = true;
+                    break;
+                }
             }
+            if (!updated_existing) {
+                wallet_entries_.push_back({lbl.trimmed().toStdString(), addr, pub_hex, bytes_to_hex(priv)});
+            }
+            save_all_wallets();
             reload_wallet_combos();
             int idx = active_addr_combo_->findData(QString::fromStdString(addr));
             if (idx >= 0) active_addr_combo_->setCurrentIndex(idx);
