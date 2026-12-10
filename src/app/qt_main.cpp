@@ -411,19 +411,22 @@ static QString format_bytes_human(uint64_t b) {
     return QString::number(b / (1024.0 * 1024.0), 'f', 2) + " MB";
 }
 
-static QPixmap qr_matrix_to_pixmap(const QrMatrix& qr, int target_px = 220) {
+static QPixmap qr_matrix_to_pixmap(const QrMatrix& qr, int target_px = 340) {
+    if (qr.size <= 0) return QPixmap();
     int quiet = 4;
     int total = qr.size + quiet * 2;
+    int scale = std::max(2, target_px / total);
+    int out_px = total * scale;
     QImage img(total, total, QImage::Format_RGB32);
     img.fill(Qt::white);
     for (int r = 0; r < qr.size; ++r) {
         for (int c = 0; c < qr.size; ++c) {
             if (qr.get(r, c)) {
-                img.setPixel(c + quiet, r + quiet, qRgb(15, 23, 42));
+                img.setPixel(c + quiet, r + quiet, qRgb(0, 0, 0));
             }
         }
     }
-    return QPixmap::fromImage(img.scaled(target_px, target_px, Qt::KeepAspectRatio, Qt::FastTransformation));
+    return QPixmap::fromImage(img.scaled(out_px, out_px, Qt::KeepAspectRatio, Qt::FastTransformation));
 }
 
 static QIcon create_pickaxe_icon() {
@@ -790,9 +793,13 @@ private:
     QLineEdit* qr_amt_edit_ = nullptr;
     QLineEdit* qr_fee_edit_ = nullptr;
     QCheckBox* qr_deduct_fee_chk_ = nullptr;
+    QCheckBox* qr_fast_scan_chk_ = nullptr;
     QLabel* qr_image_lbl_ = nullptr;
     QPlainTextEdit* qr_payload_out_ = nullptr;
     QrMatrix last_qr_matrix_;
+    std::vector<QrMatrix> qr_fast_frames_;
+    size_t qr_frame_idx_ = 0;
+    QTimer* qr_frame_timer_ = nullptr;
     QString last_qr_payload_;
 
     QPlainTextEdit* qr_scan_input_ = nullptr;
@@ -2939,12 +2946,35 @@ private:
         gen_row->addWidget(clear_qr_btn);
         left_lay->addLayout(gen_row);
 
+        qr_fast_scan_chk_ = new QCheckBox("Fast Scan (Animated low-density QR — easiest for phone camera)");
+        qr_fast_scan_chk_->setChecked(true);
+        left_lay->addWidget(qr_fast_scan_chk_);
+
         qr_image_lbl_ = new QLabel("Quick Pay Barcode Preview");
         qr_image_lbl_->setObjectName("QrFrameLabel");
         qr_image_lbl_->setAlignment(Qt::AlignCenter);
         qr_image_lbl_->setWordWrap(true);
-        qr_image_lbl_->setMinimumSize(220, 220);
+        qr_image_lbl_->setMinimumSize(360, 360);
         left_lay->addWidget(qr_image_lbl_);
+
+        qr_frame_timer_ = new QTimer(this);
+        qr_frame_timer_->setInterval(220);
+        connect(qr_frame_timer_, &QTimer::timeout, this, [this]() {
+            if (!qr_fast_scan_chk_->isChecked() || qr_fast_frames_.size() <= 1) return;
+            qr_frame_idx_ = (qr_frame_idx_ + 1) % qr_fast_frames_.size();
+            qr_image_lbl_->setPixmap(qr_matrix_to_pixmap(qr_fast_frames_[qr_frame_idx_], 340));
+        });
+        connect(qr_fast_scan_chk_, &QCheckBox::toggled, this, [this](bool checked) {
+            if (last_qr_matrix_.size <= 0) return;
+            if (checked && qr_fast_frames_.size() > 1) {
+                qr_frame_idx_ = 0;
+                qr_image_lbl_->setPixmap(qr_matrix_to_pixmap(qr_fast_frames_[0], 340));
+                qr_frame_timer_->start();
+            } else {
+                qr_frame_timer_->stop();
+                qr_image_lbl_->setPixmap(qr_matrix_to_pixmap(last_qr_matrix_, 360));
+            }
+        });
 
         qr_payload_out_ = new QPlainTextEdit();
         qr_payload_out_->setReadOnly(true);
@@ -2984,6 +3014,9 @@ private:
         split->addWidget(right_box);
 
         auto clear_barcode_preview = [this]() {
+            if (qr_frame_timer_) qr_frame_timer_->stop();
+            qr_fast_frames_.clear();
+            qr_frame_idx_ = 0;
             last_qr_matrix_ = QrMatrix{};
             last_qr_payload_.clear();
             qr_image_lbl_->setPixmap(QPixmap());
@@ -3065,6 +3098,7 @@ private:
                     std::string auto_fee;
                     std::string payload;
                     QrMatrix matrix;
+                    std::vector<QrMatrix> fast_frames;
                     std::string pub_hex;
                     int64_t used_leaf = -1;
                     std::vector<uint32_t> chain_leaves;
@@ -3148,6 +3182,19 @@ private:
                     res.payload = tx.to_qr_payload();
                     std::string barcode_payload = tx.to_qr_barcode_string();
                     res.matrix = encode_qr_byte_mode(barcode_payload);
+                    const size_t chunk_sz = 420;
+                    if (barcode_payload.size() > chunk_sz) {
+                        std::string crc4 = hash256_hex(barcode_payload).substr(0, 4);
+                        for (char& ch : crc4) ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+                        const size_t total = (barcode_payload.size() + chunk_sz - 1) / chunk_sz;
+                        for (size_t i = 0; i < total; ++i) {
+                            size_t start = i * chunk_sz;
+                            size_t len = std::min(chunk_sz, barcode_payload.size() - start);
+                            std::string fstr = "QPQR-F:" + std::to_string(i + 1) + "/" +
+                                std::to_string(total) + "/" + crc4 + ":" + barcode_payload.substr(start, len);
+                            res.fast_frames.push_back(encode_qr_byte_mode(fstr));
+                        }
+                    }
                     res.ok = true;
                 } catch (const std::exception& ex) {
                     res.err = ex.what();
@@ -3176,7 +3223,15 @@ private:
                     last_qr_payload_ = QString::fromStdString(res.payload);
                     qr_payload_out_->setPlainText(last_qr_payload_);
                     last_qr_matrix_ = res.matrix;
-                    qr_image_lbl_->setPixmap(qr_matrix_to_pixmap(last_qr_matrix_, 240));
+                    qr_fast_frames_ = std::move(res.fast_frames);
+                    qr_frame_idx_ = 0;
+                    if (qr_fast_scan_chk_->isChecked() && qr_fast_frames_.size() > 1) {
+                        qr_image_lbl_->setPixmap(qr_matrix_to_pixmap(qr_fast_frames_[0], 340));
+                        qr_frame_timer_->start();
+                    } else {
+                        qr_frame_timer_->stop();
+                        qr_image_lbl_->setPixmap(qr_matrix_to_pixmap(last_qr_matrix_, 360));
+                    }
                 }, Qt::QueuedConnection);
             }).detach();
         };
