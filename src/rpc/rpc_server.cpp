@@ -473,6 +473,11 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
             res["sig"] = JsonValue(info->tx.sig);
         }
         res["script"] = JsonValue(info->tx.script);
+        if (info->tx.is_qpl_upgrade() && !info->in_mempool && info->block_height >= 0) {
+            if (auto blk = node_.get_block_by_height(static_cast<uint64_t>(info->block_height))) {
+                res["credited_to"] = JsonValue(blk->header.miner);
+            }
+        }
         res["timestamp"] = JsonValue(info->timestamp);
         res["to"] = JsonValue(info->tx.to);
         res["tx"] = JsonValue(info->tx.to_rpc_json_object());
