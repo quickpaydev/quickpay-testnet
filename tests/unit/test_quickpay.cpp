@@ -1278,6 +1278,52 @@ static void test_qpl_upgrade_protocol() {
                               addr_miner, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {spend_new});
     ++h;
     assert(chain.submit_block(b_new).valid);
+
+    // 4. QPQR-R (515201) mutual payment with QPL-Upgrade Epoch-1 payer (addr_a -> addr_miner)
+    std::string pk_m_hex = bytes_to_hex(pk_m);
+    P2PTxQKH qr_from_upgraded;
+    qr_from_upgraded.from = addr_a;
+    qr_from_upgraded.to = addr_miner;
+    qr_from_upgraded.amount = Decimal::parse("1.00000000");
+    qr_from_upgraded.fee = Decimal::parse("0.01000000");
+    qr_from_upgraded.nonce = nonce + 1;
+    qr_from_upgraded.script = "515201";
+    qr_from_upgraded.pubkey = pk_a1_hex;
+    qr_from_upgraded.sign(sk_a1, default_signature_scheme(), 1);
+    qr_from_upgraded.counter_sign_recipient(sk_m, pk_m_hex, default_signature_scheme(), 0);
+    assert(mp2.add_tx(qr_from_upgraded, chain).accepted);
+    Block b_qr1 = Block::mine("02", "1", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_miner, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {qr_from_upgraded});
+    ++h;
+    assert(chain.submit_block(b_qr1).valid);
+
+    // 5. QPQR-R (515201) mutual payment with QPL-Upgrade Epoch-1 recipient (addr_miner -> addr_a)
+    P2PTxQKH qr_to_upgraded;
+    qr_to_upgraded.from = addr_miner;
+    qr_to_upgraded.to = addr_a;
+    qr_to_upgraded.amount = Decimal::parse("1.00000000");
+    qr_to_upgraded.fee = Decimal::parse("0.01000000");
+    qr_to_upgraded.nonce = chain.nonce_of(addr_miner);
+    qr_to_upgraded.script = "515201";
+    qr_to_upgraded.pubkey = pk_m_hex;
+    qr_to_upgraded.sign(sk_m, default_signature_scheme(), 1);
+    // Without allow_upgraded_recipient, Epoch-1 recipient pubkey does not match Epoch-0 address hash:
+    bool threw_epoch0_check = false;
+    try {
+        P2PTxQKH tmp = qr_to_upgraded;
+        tmp.counter_sign_recipient(sk_a1, pk_a1_hex, default_signature_scheme(), 2, false);
+    } catch (const std::invalid_argument&) {
+        threw_epoch0_check = true;
+    }
+    assert(threw_epoch0_check);
+    qr_to_upgraded.counter_sign_recipient(sk_a1, pk_a1_hex, default_signature_scheme(), 2, true);
+    assert(!qr_to_upgraded.verify_signature_for_network("02", false, default_signature_scheme(), ""));
+    assert(qr_to_upgraded.verify_signature_for_network("02", false, default_signature_scheme(), pk_a1_hex));
+    assert(mp2.add_tx(qr_to_upgraded, chain).accepted);
+    Block b_qr2 = Block::mine("02", "1", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_miner, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {qr_to_upgraded});
+    ++h;
+    assert(chain.submit_block(b_qr2).valid);
 }
 
 int main() {

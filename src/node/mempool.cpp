@@ -250,7 +250,8 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
         return {false, "", "Transaction fee below minimum fee-per-weight relay policy"};
     }
     const bool v7_active = chain.is_v7_active_at(chain.height());
-    if (!tx.verify_signature_for_network(ver, v7_active, scheme_)) {
+    const std::string expected_rec_pk = tx.is_qr_mutual() ? chain.active_pq_pubkey(tx.to) : "";
+    if (!tx.verify_signature_for_network(ver, v7_active, scheme_, expected_rec_pk)) {
         return {false, "", "Invalid transaction signature"};
     }
     try {

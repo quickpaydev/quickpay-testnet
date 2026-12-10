@@ -445,7 +445,8 @@ void P2PTxQKH::sign_for_network(const std::vector<uint8_t>& private_key,
 void P2PTxQKH::counter_sign_recipient(const std::vector<uint8_t>& recipient_privkey,
                                       const std::string& recipient_pubkey_hex,
                                       const ISignatureScheme& scheme,
-                                      int64_t recipient_leaf_idx) {
+                                      int64_t recipient_leaf_idx,
+                                      bool allow_upgraded_recipient) {
     if (!is_qr_mutual()) {
         throw std::invalid_argument("Transaction is not a 2-party QR mutual payment");
     }
@@ -453,7 +454,12 @@ void P2PTxQKH::counter_sign_recipient(const std::vector<uint8_t>& recipient_priv
         throw std::invalid_argument("Payer signature in QR is invalid");
     }
     try {
-        if (!pubkey_matches_qkh_address(hex_to_bytes(recipient_pubkey_hex), to)) {
+        auto rec_bytes = hex_to_bytes(recipient_pubkey_hex);
+        if (allow_upgraded_recipient) {
+            if (!is_valid_qkh_address(to) || rec_bytes.size() < 32) {
+                throw std::invalid_argument("Recipient pubkey or 'to' address is invalid");
+            }
+        } else if (!pubkey_matches_qkh_address(rec_bytes, to)) {
             throw std::invalid_argument("Recipient pubkey does not match transaction 'to' address");
         }
     } catch (const std::invalid_argument&) {
@@ -471,7 +477,8 @@ void P2PTxQKH::counter_sign_recipient_for_network(const std::vector<uint8_t>& re
                                                   const std::string& recipient_pubkey_hex,
                                                   const std::string& network_version,
                                                   const ISignatureScheme& scheme,
-                                                  int64_t recipient_leaf_idx) {
+                                                  int64_t recipient_leaf_idx,
+                                                  bool allow_upgraded_recipient) {
     if (!is_valid_network_version_tag(network_version)) {
         throw std::invalid_argument("Invalid network version tag for recipient counter-signing");
     }
@@ -483,7 +490,12 @@ void P2PTxQKH::counter_sign_recipient_for_network(const std::vector<uint8_t>& re
         throw std::invalid_argument("Payer signature in QR is invalid for target network");
     }
     try {
-        if (!pubkey_matches_qkh_address(hex_to_bytes(recipient_pubkey_hex), to, network_version)) {
+        auto rec_bytes = hex_to_bytes(recipient_pubkey_hex);
+        if (allow_upgraded_recipient) {
+            if (!is_valid_qkh_address_for_network(to, network_version) || rec_bytes.size() < 32) {
+                throw std::invalid_argument("Recipient pubkey or 'to' address is invalid for target network");
+            }
+        } else if (!pubkey_matches_qkh_address(rec_bytes, to, network_version)) {
             throw std::invalid_argument("Recipient pubkey does not match transaction 'to' address for target network");
         }
     } catch (const std::invalid_argument&) {
@@ -503,7 +515,8 @@ bool P2PTxQKH::verify_signature(const ISignatureScheme& scheme) const {
 
 bool P2PTxQKH::verify_signature_for_network(const std::string& network_version,
                                             bool require_network_binding,
-                                            const ISignatureScheme& scheme) const {
+                                            const ISignatureScheme& scheme,
+                                            const std::string& expected_recipient_pk) const {
     if (require_network_binding && !is_valid_network_version_tag(network_version)) {
         return false;
     }
@@ -551,9 +564,22 @@ bool P2PTxQKH::verify_signature_for_network(const std::string& network_version,
     std::string b_pub = rest.substr(0, b_pub_len);
     std::string b_sig = rest.substr(b_pub_len);
     try {
-        bool match_to = require_network_binding
-            ? pubkey_matches_qkh_address(hex_to_bytes(b_pub), to, network_version)
-            : pubkey_matches_qkh_address(hex_to_bytes(b_pub), to);
+        bool match_to = false;
+        if (expected_recipient_pk == "*") {
+            const bool valid_to = require_network_binding
+                ? is_valid_qkh_address_for_network(to, network_version)
+                : is_valid_qkh_address(to);
+            match_to = valid_to && (hex_to_bytes(b_pub).size() >= 32);
+        } else if (!expected_recipient_pk.empty()) {
+            const bool valid_to = require_network_binding
+                ? is_valid_qkh_address_for_network(to, network_version)
+                : is_valid_qkh_address(to);
+            match_to = valid_to && (b_pub == expected_recipient_pk);
+        } else {
+            match_to = require_network_binding
+                ? pubkey_matches_qkh_address(hex_to_bytes(b_pub), to, network_version)
+                : pubkey_matches_qkh_address(hex_to_bytes(b_pub), to);
+        }
         if (!match_to) {
             return false;
         }

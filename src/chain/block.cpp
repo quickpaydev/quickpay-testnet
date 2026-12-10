@@ -198,8 +198,10 @@ Block Block::mine(const std::string& version,
         if (!tx.amount.is_positive() || tx.fee.is_negative()) {
             throw std::invalid_argument("Invalid monetary amount or fee in P2P transaction");
         }
-        const bool v7_sig_ok = tx.verify_signature_for_network(version, true, scheme);
-        const bool v6_sig_ok = !is_protocol_active(version, index, 7) && tx.verify_signature(scheme);
+        const std::string rec_pk_opt = tx.is_qr_mutual() ? "*" : "";
+        const bool v7_sig_ok = tx.verify_signature_for_network(version, true, scheme, rec_pk_opt);
+        const bool v6_sig_ok = !is_protocol_active(version, index, 7) &&
+            tx.verify_signature_for_network("", false, scheme, rec_pk_opt);
         if (!v7_sig_ok && !v6_sig_ok) {
             throw std::invalid_argument("P2P transaction failed signature verification before mining");
         }

@@ -621,7 +621,8 @@ ValidationResult QuickPayChain::validate_context_free(
                 : "Legacy non-quantum transactions and QPQR1 payloads rejected after height 10000");
         }
         const bool v7_active = is_v7_active_at(block.header.index);
-        if (!tx.verify_signature_for_network(network_version_, v7_active, scheme_)) {
+        const std::string expected_rec_pk = tx.is_qr_mutual() ? active_pq_pubkey(tx.to) : "";
+        if (!tx.verify_signature_for_network(network_version_, v7_active, scheme_, expected_rec_pk)) {
             return ValidationResult::fail(5, "P2P transaction signature verification failed");
         }
         if (!tx.script.empty() && !is_valid_hex(tx.script)) {

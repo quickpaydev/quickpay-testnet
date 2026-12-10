@@ -3267,12 +3267,36 @@ private:
                 const bool payer_sig_ok = is_pq_pubkey_hex(tx.pubkey)
                     ? quantum_signature_scheme().verify(tx.pubkey, tx.signing_payload_bytes(), tx.sig)
                     : default_signature_scheme().verify(tx.pubkey, tx.signing_payload_bytes(), tx.sig);
-                if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, network_version_tag()) || !payer_sig_ok) {
+                if (!payer_sig_ok) {
                     throw std::runtime_error("Payer signature in Quick Pay Barcode is invalid");
+                }
+                if (!pubkey_matches_qkh_address(hex_to_bytes(tx.pubkey), tx.from, network_version_tag())) {
+                    JsonObject qp;
+                    qp["address"] = JsonValue(tx.from);
+                    JsonValue qinfo = rpc_call("getaccountinfo", qp);
+                    const auto& qobj = qinfo.as_object();
+                    auto ait = qobj.find("active_pq_pubkey");
+                    std::string active_pk = (ait != qobj.end() && ait->second.is_string()) ? ait->second.as_string() : "";
+                    if (active_pk.empty() || active_pk != tx.pubkey) {
+                        throw std::runtime_error("Payer pubkey in Quick Pay Barcode does not match active on-chain key for " + tx.from);
+                    }
                 }
                 std::string rec_net_addr = display_address_for_network(*rec);
                 if (tx.to != rec_net_addr) {
                     throw std::runtime_error("Quick Pay Barcode Recipient (" + tx.to + ") does not match selected wallet address (" + rec_net_addr + ")");
+                }
+                bool allow_upgraded_rec = false;
+                if (!pubkey_matches_qkh_address(hex_to_bytes(rec->pubkey_hex), rec_net_addr, network_version_tag())) {
+                    JsonObject rp;
+                    rp["address"] = JsonValue(rec_net_addr);
+                    JsonValue rinfo = rpc_call("getaccountinfo", rp);
+                    const auto& robj = rinfo.as_object();
+                    auto rait = robj.find("active_pq_pubkey");
+                    std::string active_rec_pk = (rait != robj.end() && rait->second.is_string()) ? rait->second.as_string() : "";
+                    if (active_rec_pk.empty() || active_rec_pk != rec->pubkey_hex) {
+                        throw std::runtime_error("Recipient wallet key is out of sync with active on-chain key for " + rec_net_addr);
+                    }
+                    allow_upgraded_rec = true;
                 }
                 int64_t rec_leaf = -1;
                 if (is_pq_pubkey_hex(rec->pubkey_hex)) {
@@ -3282,7 +3306,7 @@ private:
                         throw std::runtime_error("All 128 WOTS+ one-time leaves for this recipient key are exhausted. Create a new quantum address.");
                     }
                 }
-                tx.counter_sign_recipient(rec_priv, rec->pubkey_hex, default_signature_scheme(), rec_leaf);
+                tx.counter_sign_recipient(rec_priv, rec->pubkey_hex, default_signature_scheme(), rec_leaf, allow_upgraded_rec);
                 if (rec_leaf >= 0) record_used_pq_leaf(rec->pubkey_hex, static_cast<uint32_t>(rec_leaf));
                 JsonObject sp;
                 sp["tx"] = JsonValue(tx.to_json_object());

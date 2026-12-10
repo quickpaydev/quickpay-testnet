@@ -82,19 +82,22 @@ struct P2PTxQKH {
     void counter_sign_recipient(const std::vector<uint8_t>& recipient_privkey,
                                 const std::string& recipient_pubkey_hex,
                                 const ISignatureScheme& scheme = default_signature_scheme(),
-                                int64_t recipient_leaf_idx = -1);
+                                int64_t recipient_leaf_idx = -1,
+                                bool allow_upgraded_recipient = false);
 
     void counter_sign_recipient_for_network(const std::vector<uint8_t>& recipient_privkey,
                                             const std::string& recipient_pubkey_hex,
                                             const std::string& network_version,
                                             const ISignatureScheme& scheme = default_signature_scheme(),
-                                            int64_t recipient_leaf_idx = -1);
+                                            int64_t recipient_leaf_idx = -1,
+                                            bool allow_upgraded_recipient = false);
 
     bool verify_signature(const ISignatureScheme& scheme = default_signature_scheme()) const;
 
     bool verify_signature_for_network(const std::string& network_version,
                                       bool require_network_binding,
-                                      const ISignatureScheme& scheme = default_signature_scheme()) const;
+                                      const ISignatureScheme& scheme = default_signature_scheme(),
+                                      const std::string& expected_recipient_pk = "") const;
 
     bool is_full_pq_signed() const;
 
