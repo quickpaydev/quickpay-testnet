@@ -738,9 +738,18 @@ void QuickPayNode::accept_loop() {
             std::lock_guard<std::mutex> lk(peers_mu_);
             if (peers_.size() >= config_.max_peers) {
                 reject_inbound = true;
-            } else if (!rip.empty() && banned_ips_.count(rip) > 0) {
-                reject_inbound = true;
-            } else if (!rip.empty() && rip != "127.0.0.1" && rip != "::1") {
+            } else if (!rip.empty()) {
+                auto bit = banned_ips_.find(rip);
+                if (bit != banned_ips_.end()) {
+                    uint64_t now_s = static_cast<uint64_t>(std::time(nullptr));
+                    if (now_s < bit->second) {
+                        reject_inbound = true;
+                    } else {
+                        banned_ips_.erase(bit);
+                    }
+                }
+            }
+            if (!reject_inbound && !rip.empty() && rip != "127.0.0.1" && rip != "::1") {
                 size_t same_ip = 0;
                 for (const auto& kv : peers_) {
                     if (kv.second->alive.load() && kv.second->info.inbound && kv.second->info.remote_ip == rip) {
@@ -974,7 +983,9 @@ void QuickPayNode::penalize_peer(const std::shared_ptr<PeerConn>& peer, int poin
                    peer->info.remote_ip != "127.0.0.1" &&
                    peer->info.remote_ip != "::1" &&
                    banned_ips_.size() < 1024) {
-            banned_ips_.insert(peer->info.remote_ip);
+            uint64_t ban_until = static_cast<uint64_t>(std::time(nullptr)) + 600ULL;
+            banned_ips_[peer->info.remote_ip] = ban_until;
+            emit_log("P2P", "Temporarily banned inbound IP=" + peer->info.remote_ip + " for 600s");
         }
     }
 }

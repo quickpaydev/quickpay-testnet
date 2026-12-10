@@ -207,7 +207,7 @@ private:
     mutable std::mutex peers_mu_;
     std::unordered_map<uint64_t, std::shared_ptr<PeerConn>> peers_;
     std::set<std::string> banned_endpoints_;
-    std::set<std::string> banned_ips_;
+    std::unordered_map<std::string, uint64_t> banned_ips_;
     std::set<std::string> known_peers_;
     std::set<std::string> connecting_endpoints_;
     std::vector<std::pair<std::shared_ptr<PeerConn>, std::thread>> peer_threads_;
