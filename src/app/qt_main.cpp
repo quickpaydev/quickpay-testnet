@@ -1103,9 +1103,21 @@ private:
     }
 
     std::string display_address_for_network(const GuiWalletEntry& e) const {
+        const uint8_t target_pfx = address_prefix_byte();
+        if (!e.address.empty()) {
+            try {
+                std::vector<uint8_t> raw = base58_decode(e.address);
+                if (raw.size() == 25) {
+                    if (raw[0] == target_pfx) return e.address;
+                    raw[0] = target_pfx;
+                    return base58_encode(raw);
+                }
+            } catch (...) {}
+            return e.address;
+        }
         if (!e.pubkey_hex.empty()) {
             try {
-                return derive_qkh_address(hex_to_bytes(e.pubkey_hex), address_prefix_byte());
+                return derive_qkh_address(hex_to_bytes(e.pubkey_hex), target_pfx);
             } catch (...) {}
         }
         return e.address;
@@ -2236,6 +2248,15 @@ private:
             JsonValue ar = rpc_call("getaddresstxs", ap);
             const auto& ao = ar.as_object();
             const uint64_t epoch = ao.count("pq_epoch") ? static_cast<uint64_t>(ao.at("pq_epoch").as_int()) : 0ULL;
+            if (ao.count("active_pq_pubkey") && ao.at("active_pq_pubkey").is_string()) {
+                const std::string on_chain_pk = ao.at("active_pq_pubkey").as_string();
+                if (!on_chain_pk.empty() && on_chain_pk != e->pubkey_hex) {
+                    throw std::runtime_error(
+                        "Wallet key is out of sync with on-chain Epoch " + std::to_string(epoch) +
+                        " active pubkey (already upgraded on another device). Import the Epoch " +
+                        std::to_string(epoch) + " private key first.");
+                }
+            }
             std::vector<uint32_t> chain_leaves;
             if (ao.count("used_pq_leaves") && ao.at("used_pq_leaves").is_array()) {
                 for (const auto& lv : ao.at("used_pq_leaves").as_array()) {
