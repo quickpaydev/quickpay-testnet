@@ -2273,7 +2273,7 @@ private:
             uint64_t nonce = static_cast<uint64_t>(ao.at("nonce").as_int());
             JsonObject ep;
             ep["blocks"] = JsonValue(1);
-            ep["weight"] = JsonValue(5200);
+            ep["weight"] = JsonValue(5600);
             Decimal fee = Decimal::parse(rpc_call("estimatefee", ep).as_object().at("estimated_fee").as_string());
             Decimal cost = Decimal::from_raw(P2PTxQKH::QPL_UPGRADE_COST_RAW);
             if (spendable < cost + fee) {
