@@ -184,6 +184,13 @@ std::string QuickPayChain::active_pq_pubkey(const std::string& qkh_addr) const {
     return (it == exec_state_.active_pq_pubkeys.end()) ? std::string() : it->second;
 }
 
+std::string QuickPayChain::address_for_active_pq_pubkey(const std::string& pubkey_hex) const {
+    for (const auto& kv : exec_state_.active_pq_pubkeys) {
+        if (kv.second == pubkey_hex) return kv.first;
+    }
+    return std::string();
+}
+
 bool QuickPayChain::is_qpl_ref_txid_used(const std::string& ref_txid) const {
     return exec_state_.used_qpl_ref_txids.find(ref_txid) != exec_state_.used_qpl_ref_txids.end();
 }

@@ -166,6 +166,7 @@ public:
     std::vector<uint32_t> used_pq_leaves_for_address(const std::string& qkh_addr) const;
     uint64_t pq_epoch_of(const std::string& qkh_addr) const;
     std::string active_pq_pubkey_of(const std::string& qkh_addr) const;
+    std::string address_for_active_pq_pubkey(const std::string& pubkey_hex) const;
     std::string find_available_qpl_ref_txid(const std::string& qkh_addr) const;
     bool is_pq_leaf_db_healthy() const;
     std::string pq_leaf_db_error() const;

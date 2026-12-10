@@ -98,6 +98,7 @@ public:
     bool is_qpl_active_at(uint64_t height) const;
     uint64_t pq_epoch(const std::string& qkh_addr) const;
     std::string active_pq_pubkey(const std::string& qkh_addr) const;
+    std::string address_for_active_pq_pubkey(const std::string& pubkey_hex) const;
     bool is_qpl_ref_txid_used(const std::string& ref_txid) const;
     bool is_valid_qpl_ref_txid_for_addr(const std::string& ref_txid, const std::string& qkh_addr) const;
     std::string find_available_qpl_ref_txid(const std::string& qkh_addr) const;

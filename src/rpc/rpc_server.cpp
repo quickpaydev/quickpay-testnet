@@ -428,7 +428,10 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
             if (pub_bytes.size() != 32 && pub_bytes.size() != 33 && pub_bytes.size() != 65) {
                 return make_rpc_err(id, -32602, "Invalid 'pubkey' length (expected compressed 33-byte or 32-byte key)");
             }
-            addr = derive_qkh_address(pub_bytes, node_.network_params().address_prefix_byte);
+            addr = node_.address_for_active_pq_pubkey(pub_hex);
+            if (addr.empty()) {
+                addr = derive_qkh_address(pub_bytes, node_.network_params().address_prefix_byte);
+            }
             pubkey_out = std::move(pub_hex);
         } else {
             return make_rpc_err(id, -32602, "Missing 'address' or 'pubkey' parameter");
@@ -503,7 +506,10 @@ JsonValue RpcServer::handle_request(const JsonValue& req) {
             if (pub_bytes.size() != 32 && pub_bytes.size() != 33 && pub_bytes.size() != 65) {
                 return make_rpc_err(id, -32602, "Invalid 'pubkey' length (expected compressed 33-byte or 32-byte key)");
             }
-            addr = derive_qkh_address(pub_bytes, node_.network_params().address_prefix_byte);
+            addr = node_.address_for_active_pq_pubkey(pub_hex);
+            if (addr.empty()) {
+                addr = derive_qkh_address(pub_bytes, node_.network_params().address_prefix_byte);
+            }
             pubkey_out = std::move(pub_hex);
         } else {
             return make_rpc_err(id, -32602, method == "getaddresstxs" ? "Missing 'address' or 'pubkey' parameter" : "Missing 'pubkey' parameter");
