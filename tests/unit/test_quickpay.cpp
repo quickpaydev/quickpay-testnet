@@ -1380,14 +1380,20 @@ static void test_double_spend_attacks() {
     P2PTxQKH tx_m2_same_fee = tx_m1;
     tx_m2_same_fee.to = addr_m2;
     tx_m2_same_fee.sign(sk_atk, default_signature_scheme(), 1);
-    assert(!mp.add_tx(tx_m2_same_fee, chain).accepted);
+    auto r1 = mp.add_tx(tx_m2_same_fee, chain);
+    std::cout << "[DOUBLE-SPEND #1] Same-nonce equal-fee mempool conflict -> accepted="
+              << (r1.accepted ? "true" : "false") << " reason=\"" << r1.reason << "\"\n";
+    assert(!r1.accepted);
 
     // Attack 2: WOTS+ leaf-reuse RBF double-spend even with 5x higher fee (MUST fail)
     P2PTxQKH tx_rbf_reuse = tx_m1;
     tx_rbf_reuse.to = addr_m2;
     tx_rbf_reuse.fee = Decimal::parse("0.05000000");
     tx_rbf_reuse.sign(sk_atk, default_signature_scheme(), 0);
-    assert(!mp.add_tx(tx_rbf_reuse, chain).accepted);
+    auto r2 = mp.add_tx(tx_rbf_reuse, chain);
+    std::cout << "[DOUBLE-SPEND #2] WOTS+ leaf-reuse RBF (5x fee) -> accepted="
+              << (r2.accepted ? "true" : "false") << " reason=\"" << r2.reason << "\"\n";
+    assert(!r2.accepted);
 
     // Attack 3: Balance overdraw double-spend across sequential nonces (60 + 60 > 100, MUST fail)
     P2PTxQKH tx_overdraw = tx_m1;
@@ -1395,20 +1401,29 @@ static void test_double_spend_attacks() {
     tx_overdraw.nonce = 1;
     tx_overdraw.amount = Decimal::parse("60.00000000");
     tx_overdraw.sign(sk_atk, default_signature_scheme(), 2);
-    assert(!mp.add_tx(tx_overdraw, chain).accepted);
+    auto r3 = mp.add_tx(tx_overdraw, chain);
+    std::cout << "[DOUBLE-SPEND #3] Sequential-nonce balance overdraw (60+60>100) -> accepted="
+              << (r3.accepted ? "true" : "false") << " reason=\"" << r3.reason << "\"\n";
+    assert(!r3.accepted);
 
     // Attack 4: Intra-block double-spend (miner packs two conflicting nonce=0 TXs in one block, MUST fail)
     uint64_t next_h = chain.height();
     Block bad_blk_same_nonce = Block::mine("02", "1", next_h, chain.tip().header.block_hash, t0 + next_h * 10,
                                            addr_m1, Decimal::parse("100.00000000"),
                                            chain.expected_difficulty_prefix(), {tx_m1, tx_m2_same_fee});
-    assert(!chain.submit_block(bad_blk_same_nonce).valid);
+    auto r4a = chain.submit_block(bad_blk_same_nonce);
+    std::cout << "[DOUBLE-SPEND #4a] Intra-block same-nonce TXs -> valid="
+              << (r4a.valid ? "true" : "false") << " reason=\"" << r4a.reason << "\"\n";
+    assert(!r4a.valid);
 
     // Attack 4b: Intra-block balance overdraw (nonce=0 spending 60 + nonce=1 spending 60 > 100, MUST fail)
     Block bad_blk_overdraw = Block::mine("02", "1", next_h, chain.tip().header.block_hash, t0 + next_h * 10,
                                          addr_m1, Decimal::parse("100.00000000"),
                                          chain.expected_difficulty_prefix(), {tx_m1, tx_overdraw});
-    assert(!chain.submit_block(bad_blk_overdraw).valid);
+    auto r4b = chain.submit_block(bad_blk_overdraw);
+    std::cout << "[DOUBLE-SPEND #4b] Intra-block balance overdraw -> valid="
+              << (r4b.valid ? "true" : "false") << " reason=\"" << r4b.reason << "\"\n";
+    assert(!r4b.valid);
 
     // Attack 5: Confirmed-nonce replay after tx_m1 is mined on Branch A, then Attack 7: Fork/Reorg double-spend
     std::string common_hash = chain.tip().header.block_hash;
@@ -1421,11 +1436,17 @@ static void test_double_spend_attacks() {
     assert(chain.balance_of(addr_m2) == Decimal::parse("0.00000000"));
 
     // Replay confirmed tx_m1 into mempool & next block -> MUST fail
-    assert(!mp.add_tx(tx_m1, chain).accepted);
+    auto r5m = mp.add_tx(tx_m1, chain);
+    std::cout << "[DOUBLE-SPEND #5a] Confirmed-TX mempool replay -> accepted="
+              << (r5m.accepted ? "true" : "false") << " reason=\"" << r5m.reason << "\"\n";
+    assert(!r5m.accepted);
     Block replay_blk = Block::mine("02", "1", branch_h + 1, chain.tip().header.block_hash, t0 + (branch_h + 1) * 10,
                                    addr_m1, Decimal::parse("100.00000000"),
                                    chain.expected_difficulty_prefix(), {tx_m1});
-    assert(!chain.submit_block(replay_blk).valid);
+    auto r5b = chain.submit_block(replay_blk);
+    std::cout << "[DOUBLE-SPEND #5b] Confirmed-TX block replay -> valid="
+              << (r5b.valid ? "true" : "false") << " reason=\"" << r5b.reason << "\"\n";
+    assert(!r5b.valid);
 
     // Attack 7: Heavier-work Branch B (2 blocks) spends same nonce=0 to addr_m2 using fresh leaf #3
     P2PTxQKH tx_m2_fresh = tx_m1;
@@ -1446,18 +1467,158 @@ static void test_double_spend_attacks() {
     assert(chain.balance_of(addr_atk) == Decimal::parse("39.99000000"));
     assert(chain.nonce_of(addr_atk) == 1);
     assert(chain.balance_of(addr_m2) >= Decimal::parse("60.00000000"));
-    // Exposed leaf #0 from orphaned tx_m1 remains blocked in mempool for any new conflicting TX
-    P2PTxQKH tx_reuse_after_reorg;
-    tx_reuse_after_reorg.from = addr_atk;
-    tx_reuse_after_reorg.to = addr_m1;
-    tx_reuse_after_reorg.amount = Decimal::parse("1.00000000");
-    tx_reuse_after_reorg.fee = Decimal::parse("0.01000000");
-    tx_reuse_after_reorg.nonce = 1;
-    tx_reuse_after_reorg.script = "76a91403";
-    tx_reuse_after_reorg.pubkey = pk_atk_hex;
-    tx_reuse_after_reorg.sign(sk_atk, default_signature_scheme(), 0);
-    // Note: Mempool tracks exposed leaves from node/reorg; verify chain rejects nonce=0 replay on Branch B too
-    assert(!mp.add_tx(tx_m1, chain).accepted);
+    auto r6 = mp.add_tx(tx_m1, chain);
+    std::cout << "[DOUBLE-SPEND #6] Fork/reorg conservation -> atk_bal=" << chain.balance_of(addr_atk).to_string()
+              << " atk_nonce=" << chain.nonce_of(addr_atk)
+              << " old_branch_replay_accepted=" << (r6.accepted ? "true" : "false")
+              << " reason=\"" << r6.reason << "\"\n";
+    assert(!r6.accepted);
+}
+
+static void test_tx_penetration_audit() {
+    std::vector<uint8_t> sk_a(32, 0x81);
+    std::vector<uint8_t> sk_b(32, 0x82);
+    auto pk_a = derive_pq_public_key(sk_a);
+    auto pk_b = derive_pq_public_key(sk_b);
+    std::string pk_a_hex = bytes_to_hex(pk_a);
+    std::string pk_b_hex = bytes_to_hex(pk_b);
+    std::string addr_a = derive_qkh_address(pk_a, 0x78);
+    std::string addr_b = derive_qkh_address(pk_b, 0x78);
+
+    auto np = get_network_params(NetworkType::Regtest);
+    QuickPayChain chain("02");
+    uint64_t t0 = 1796800000ULL;
+    Block g = Block::mine("02", "0", 0, std::string(64, '0'), t0, addr_a,
+                          Decimal::parse("100.00000000"), "0", {});
+    assert(chain.submit_block(g).valid);
+    for (uint64_t h = 1; h <= np.coinbase_maturity + 1; ++h) {
+        Block b = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_b, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+        assert(chain.submit_block(b).valid);
+    }
+
+    Mempool mp(100);
+
+    // PEN-1: Monetary overflow DoS (INT64_MAX amount + 1 QP fee) must not crash mempool or block validation
+    {
+        P2PTxQKH tx_ov;
+        tx_ov.from = addr_a;
+        tx_ov.to = addr_b;
+        tx_ov.amount = Decimal::from_raw(std::numeric_limits<int64_t>::max());
+        tx_ov.fee = Decimal::parse("1.00000000");
+        tx_ov.nonce = 0;
+        tx_ov.script = "76a91403";
+        tx_ov.pubkey = pk_a_hex;
+        tx_ov.sign(sk_a, default_signature_scheme(), 0);
+        auto res = mp.add_tx(tx_ov, chain);
+        std::cout << "[PENTEST #1] INT64_MAX monetary overflow -> accepted="
+                  << (res.accepted ? "true" : "false") << " reason=\"" << res.reason << "\"\n";
+        assert(!res.accepted);
+    }
+
+    // PEN-2: Strict fixed-8 / negative / zero amount & fee parsing
+    for (const char* bad_amt : {"0.00000000", "-1.00000000", "1.0", "01.00000000"}) {
+        bool rejected = false;
+        try {
+            JsonObject obj;
+            obj["from"] = JsonValue(addr_a);
+            obj["to"] = JsonValue(addr_b);
+            obj["amount"] = JsonValue(std::string(bad_amt));
+            obj["fee"] = JsonValue(std::string("0.01000000"));
+            obj["nonce"] = JsonValue(int64_t{0});
+            obj["script"] = JsonValue(std::string("76a91403"));
+            obj["pubkey"] = JsonValue(pk_a_hex);
+            obj["sig"] = JsonValue(std::string(4744, '0'));
+            P2PTxQKH parsed = P2PTxQKH::from_json(JsonValue(obj));
+            if (!mp.add_tx(parsed, chain).accepted) rejected = true;
+        } catch (...) {
+            rejected = true;
+        }
+        assert(rejected);
+    }
+    std::cout << "[PENTEST #2] Non-canonical/zero/negative fixed-8 amounts -> all rejected\n";
+
+    // PEN-3: Below min_fee_per_weight relay floor
+    {
+        P2PTxQKH tx_lowfee;
+        tx_lowfee.from = addr_a;
+        tx_lowfee.to = addr_b;
+        tx_lowfee.amount = Decimal::parse("1.00000000");
+        tx_lowfee.fee = Decimal::parse("0.00000001");
+        tx_lowfee.nonce = 0;
+        tx_lowfee.script = "76a91403";
+        tx_lowfee.pubkey = pk_a_hex;
+        tx_lowfee.sign(sk_a, default_signature_scheme(), 1);
+        auto res = mp.add_tx(tx_lowfee, chain);
+        std::cout << "[PENTEST #3] Below min-fee-per-weight -> accepted="
+                  << (res.accepted ? "true" : "false") << " reason=\"" << res.reason << "\"\n";
+        assert(!res.accepted);
+    }
+
+    // PEN-4: QPQR-R (515201) tampering, trailing-byte malleability, stripped counter-sig, and same-leaf collision
+    {
+        P2PTxQKH qr;
+        qr.from = addr_a;
+        qr.to = addr_b;
+        qr.amount = Decimal::parse("2.00000000");
+        qr.fee = Decimal::parse("0.01000000");
+        qr.nonce = 0;
+        qr.script = "515201";
+        qr.pubkey = pk_a_hex;
+        qr.sign(sk_a, default_signature_scheme(), 2);
+        auto stripped = mp.add_tx(qr, chain);
+        assert(!stripped.accepted);
+
+        qr.counter_sign_recipient(sk_b, pk_b_hex, default_signature_scheme(), 0);
+        P2PTxQKH qr_ext = qr;
+        qr_ext.sig += "00";
+        assert(!mp.add_tx(qr_ext, chain).accepted);
+
+        P2PTxQKH qr_tamper = qr;
+        qr_tamper.amount = Decimal::parse("20.00000000");
+        assert(!mp.add_tx(qr_tamper, chain).accepted);
+
+        // Self-payment QPQR-R using same leaf index 3 for both payer & recipient
+        P2PTxQKH qr_same_leaf;
+        qr_same_leaf.from = addr_a;
+        qr_same_leaf.to = addr_a;
+        qr_same_leaf.amount = Decimal::parse("1.00000000");
+        qr_same_leaf.fee = Decimal::parse("0.01000000");
+        qr_same_leaf.nonce = 0;
+        qr_same_leaf.script = "515201";
+        qr_same_leaf.pubkey = pk_a_hex;
+        qr_same_leaf.sign(sk_a, default_signature_scheme(), 3);
+        qr_same_leaf.counter_sign_recipient(sk_a, pk_a_hex, default_signature_scheme(), 3);
+        auto same_leaf_res = mp.add_tx(qr_same_leaf, chain);
+        assert(!same_leaf_res.accepted);
+        std::cout << "[PENTEST #4] QPQR-R stripped/malleated/tampered/same-leaf -> all rejected (same_leaf=\""
+                  << same_leaf_res.reason << "\")\n";
+    }
+
+    // PEN-5: MEMPOOL-EVICT-01 (low-fee TX must NOT evict higher-fee TX when mempool is full)
+    {
+        Mempool mp_cap(1);
+        P2PTxQKH tx_hi;
+        tx_hi.from = addr_a;
+        tx_hi.to = addr_b;
+        tx_hi.amount = Decimal::parse("1.00000000");
+        tx_hi.fee = Decimal::parse("0.05000000");
+        tx_hi.nonce = 0;
+        tx_hi.script = "76a91403";
+        tx_hi.pubkey = pk_a_hex;
+        tx_hi.sign(sk_a, default_signature_scheme(), 4);
+        assert(mp_cap.add_tx(tx_hi, chain).accepted);
+
+        P2PTxQKH tx_lo = tx_hi;
+        tx_lo.nonce = 1;
+        tx_lo.fee = Decimal::parse("0.01000000");
+        tx_lo.sign(sk_a, default_signature_scheme(), 5);
+        auto ev_res = mp_cap.add_tx(tx_lo, chain);
+        std::cout << "[PENTEST #5] Low-fee eviction of high-fee TX -> accepted="
+                  << (ev_res.accepted ? "true" : "false") << " reason=\"" << ev_res.reason << "\"\n";
+        assert(!ev_res.accepted);
+        assert(mp_cap.contains(tx_hi.tx_id()));
+    }
 }
 
 int main() {
@@ -1477,6 +1638,7 @@ int main() {
     test_v7_network_replay_isolation();
     test_qpl_upgrade_protocol();
     test_double_spend_attacks();
+    test_tx_penetration_audit();
     std::cout << "ALL QUICKPAY UNIT & ASSERT TAMPER TESTS PASSED\n";
     return 0;
 }

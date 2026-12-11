@@ -334,6 +334,15 @@ MempoolResult Mempool::add_tx(const P2PTxQKH& tx,
             if (sit->second.empty()) by_sender_nonce_.erase(sit);
         }
     } else if (txs_by_id_.size() >= max_size_) {
+        double min_rate = std::numeric_limits<double>::max();
+        for (const auto& kv : txs_by_id_) {
+            if (kv.second.fee_rate < min_rate) {
+                min_rate = kv.second.fee_rate;
+            }
+        }
+        if (rate <= min_rate) {
+            return {false, id, "Mempool full; transaction fee rate too low"};
+        }
         evict_lowest_fee_rate();
     }
 
