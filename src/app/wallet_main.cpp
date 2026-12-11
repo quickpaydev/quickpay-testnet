@@ -6,6 +6,7 @@
 #include "quickpay/core/qr_code.hpp"
 #include "quickpay/crypto/crypto.hpp"
 #include "quickpay/rpc/rpc_server.hpp"
+#include "quickpay/wallet/leaf_store.hpp"
 
 #include <algorithm>
 #include <array>
@@ -32,84 +33,24 @@ static std::vector<uint8_t> derive_proto_pubkey(const std::vector<uint8_t>& priv
     return derive_pq_public_key(priv);
 }
 
-static std::set<uint32_t> load_wallet_used_leaves(const std::string& wallet_path, const std::string& pubkey_hex) {
-    std::set<uint32_t> out;
-    std::ifstream ifs(wallet_path + ".leaves.json", std::ios::binary);
-    if (!ifs) return out;
-    try {
-        std::ostringstream oss;
-        oss << ifs.rdbuf();
-        JsonValue v = JsonValue::parse(oss.str());
-        const auto& obj = v.as_object();
-        auto it = obj.find(pubkey_hex);
-        if (it != obj.end() && it->second.is_array()) {
-            for (const auto& elem : it->second.as_array()) {
-                if (elem.is_int() && elem.as_int() >= 0 &&
-                    static_cast<uint64_t>(elem.as_int()) < QuantumHashSignatureScheme::LEAF_COUNT) {
-                    out.insert(static_cast<uint32_t>(elem.as_int()));
-                }
-            }
-        }
-    } catch (...) {}
-    return out;
-}
-
-static void record_wallet_used_leaf(const std::string& wallet_path, const std::string& pubkey_hex, uint32_t leaf_idx) {
-    std::string path = wallet_path + ".leaves.json";
-    JsonObject root;
-    {
-        std::ifstream ifs(path, std::ios::binary);
-        if (ifs) {
-            try {
-                std::ostringstream oss;
-                oss << ifs.rdbuf();
-                JsonValue v = JsonValue::parse(oss.str());
-                if (v.is_object()) root = v.as_object();
-            } catch (...) {}
-        }
-    }
-    std::set<uint32_t> used = load_wallet_used_leaves(wallet_path, pubkey_hex);
-    if (leaf_idx >= QuantumHashSignatureScheme::LEAF_COUNT) {
-        throw std::out_of_range("WOTS+ leaf index out of bounds [0..127]");
-    }
-    used.insert(leaf_idx);
-    JsonArray arr;
-    for (uint32_t l : used) arr.emplace_back(static_cast<uint64_t>(l));
-    root[pubkey_hex] = JsonValue(std::move(arr));
-    std::string tmp = path + ".tmp";
-    {
-        std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-        if (ofs) ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
-    }
-    std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec) {
-        fs::remove(path, ec);
-        fs::rename(tmp, path, ec);
-    }
+static int64_t reserve_wallet_leaf_before_sign(const std::string& wallet_path,
+                                               const std::string& pubkey_hex,
+                                               const std::set<uint32_t>& extra_used = {},
+                                               bool reserve_last_for_sweep = true) {
+    return quickpay::wallet::reserve_next_wallet_leaf(wallet_path, pubkey_hex, extra_used, reserve_last_for_sweep);
 }
 
 static int64_t next_wallet_unused_leaf(const std::string& wallet_path,
                                        const std::string& pubkey_hex,
                                        const std::set<uint32_t>& extra_used = {},
                                        bool reserve_last_for_sweep = true) {
-    std::set<uint32_t> used = load_wallet_used_leaves(wallet_path, pubkey_hex);
-    used.insert(extra_used.begin(), extra_used.end());
-    const uint32_t total = static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT);
-    const uint32_t limit = (reserve_last_for_sweep && total > 1) ? (total - 1) : total;
-    for (uint32_t i = 0; i < limit; ++i) {
-        if (used.count(i) == 0) return static_cast<int64_t>(i);
-    }
-    return -1;
+    return quickpay::wallet::next_wallet_unused_leaf(wallet_path, pubkey_hex, extra_used, reserve_last_for_sweep);
 }
 
 static size_t wallet_remaining_leaves(const std::string& wallet_path,
                                       const std::string& pubkey_hex,
                                       const std::set<uint32_t>& extra_used = {}) {
-    std::set<uint32_t> used = load_wallet_used_leaves(wallet_path, pubkey_hex);
-    used.insert(extra_used.begin(), extra_used.end());
-    const size_t total = QuantumHashSignatureScheme::LEAF_COUNT;
-    return (used.size() >= total) ? 0 : (total - used.size());
+    return quickpay::wallet::wallet_remaining_leaves(wallet_path, pubkey_hex, extra_used);
 }
 
 static std::set<uint32_t> fetch_rpc_used_pq_leaves(const std::string& host,
@@ -550,11 +491,10 @@ int main(int argc, char* argv[]) {
             tx.pubkey = e->pubkey_hex;
             int64_t leaf = -1;
             if (is_pq) {
-                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex);
+                leaf = reserve_wallet_leaf_before_sign(wallet_path, e->pubkey_hex);
                 if (leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
             }
             tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), leaf);
-            if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
             std::cout << tx.canonical_json() << "\n";
             return 0;
         }
@@ -595,7 +535,7 @@ int main(int argc, char* argv[]) {
                     std::cerr << "WARNING: Only " << rem << " / " << QuantumHashSignatureScheme::LEAF_COUNT
                               << " WOTS+ signatures remaining for " << e->address << ". Run 'sweep' soon.\n";
                 }
-                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used, true);
+                leaf = reserve_wallet_leaf_before_sign(wallet_path, e->pubkey_hex, chain_used, true);
                 if (leaf < 0) {
                     if (next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used, false) >= 0) {
                         throw std::runtime_error("Only reserved sweep leaf (#127) remains. Run 'quickpay_wallet sweep " + e->address + "' to rotate funds.");
@@ -604,7 +544,6 @@ int main(int argc, char* argv[]) {
                 }
             }
             tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), leaf);
-            if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
 
             std::string qr_payload = tx.to_qr_payload();
             QrMatrix qr = encode_qr_byte_mode(qr_payload);
@@ -655,11 +594,10 @@ int main(int argc, char* argv[]) {
             int64_t rec_leaf = -1;
             if (is_pq_pubkey_hex(rec->pubkey_hex)) {
                 auto chain_used = fetch_rpc_used_pq_leaves(host, port, token, rec->address);
-                rec_leaf = next_wallet_unused_leaf(wallet_path, rec->pubkey_hex, chain_used);
+                rec_leaf = reserve_wallet_leaf_before_sign(wallet_path, rec->pubkey_hex, chain_used);
                 if (rec_leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for recipient key");
             }
             tx.counter_sign_recipient(hex_to_bytes(rec->privkey_hex), rec->pubkey_hex, default_signature_scheme(), rec_leaf);
-            if (rec_leaf >= 0) record_wallet_used_leaf(wallet_path, rec->pubkey_hex, static_cast<uint32_t>(rec_leaf));
 
             JsonObject sp;
             sp["tx"] = JsonValue(tx.to_json_object());
@@ -680,7 +618,7 @@ int main(int argc, char* argv[]) {
             int64_t leaf = -1;
             if (is_pq_pubkey_hex(e->pubkey_hex)) {
                 auto chain_used = fetch_rpc_used_pq_leaves(host, port, token, e->address);
-                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used, false);
+                leaf = reserve_wallet_leaf_before_sign(wallet_path, e->pubkey_hex, chain_used, false);
                 if (leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
             }
             JsonObject bp;
@@ -714,7 +652,6 @@ int main(int argc, char* argv[]) {
             tx.script = is_pq_pubkey_hex(from_pub) ? "76a91403" : "76a91400";
             tx.pubkey = from_pub;
             tx.sign(priv_bytes, default_signature_scheme(), leaf);
-            if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
 
             JsonObject sp;
             sp["tx"] = JsonValue(tx.to_json_object());
@@ -799,11 +736,10 @@ int main(int argc, char* argv[]) {
             int64_t leaf = -1;
             if (is_pq) {
                 auto chain_used = fetch_rpc_used_pq_leaves(host, port, token, e->address);
-                leaf = next_wallet_unused_leaf(wallet_path, e->pubkey_hex, chain_used);
+                leaf = reserve_wallet_leaf_before_sign(wallet_path, e->pubkey_hex, chain_used);
                 if (leaf < 0) throw std::runtime_error("All 128 WOTS+ leaves exhausted for this key");
             }
             tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), leaf);
-            if (leaf >= 0) record_wallet_used_leaf(wallet_path, e->pubkey_hex, static_cast<uint32_t>(leaf));
 
             JsonObject sp;
             sp["tx"] = JsonValue(tx.to_json_object());

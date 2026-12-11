@@ -8,6 +8,7 @@
 #include "quickpay/crypto/crypto.hpp"
 #include "quickpay/node/node.hpp"
 #include "quickpay/rpc/rpc_server.hpp"
+#include "quickpay/wallet/leaf_store.hpp"
 
 #include <QAction>
 #include <QApplication>
@@ -884,105 +885,32 @@ private:
         }
     }
 
-    std::string leaves_file_path() const {
+    std::string leaves_base_path() const {
         std::string w = wallet_edit_ ? wallet_edit_->text().toStdString() : opt_wallet_path_.toStdString();
-        return w.empty() ? std::string("quickpay_wallet.leaves.json") : (w + ".leaves.json");
+        return w.empty() ? std::string("quickpay_wallet") : w;
+    }
+
+    std::string leaves_file_path() const {
+        return leaves_base_path() + ".leaves.json";
     }
 
     std::set<uint32_t> load_used_pq_leaves(const std::string& pubkey_hex) const {
-        std::set<uint32_t> out;
-        std::ifstream ifs(leaves_file_path(), std::ios::binary);
-        if (!ifs) return out;
-        try {
-            std::ostringstream oss;
-            oss << ifs.rdbuf();
-            JsonValue v = JsonValue::parse(oss.str());
-            const auto& obj = v.as_object();
-            auto it = obj.find(pubkey_hex);
-            if (it != obj.end() && it->second.is_array()) {
-                for (const auto& elem : it->second.as_array()) {
-                    if (elem.is_int() && elem.as_int() >= 0) {
-                        out.insert(static_cast<uint32_t>(elem.as_int()) % QuantumHashSignatureScheme::LEAF_COUNT);
-                    }
-                }
-            }
-        } catch (...) {}
-        return out;
+        return quickpay::wallet::load_wallet_used_leaves(leaves_base_path(), pubkey_hex);
     }
 
     void record_used_pq_leaf(const std::string& pubkey_hex, uint32_t leaf_idx) const {
-        std::string path = leaves_file_path();
-        JsonObject root;
-        {
-            std::ifstream ifs(path, std::ios::binary);
-            if (ifs) {
-                try {
-                    std::ostringstream oss;
-                    oss << ifs.rdbuf();
-                    JsonValue v = JsonValue::parse(oss.str());
-                    if (v.is_object()) root = v.as_object();
-                } catch (...) {}
-            }
-        }
-        std::set<uint32_t> used = load_used_pq_leaves(pubkey_hex);
-        used.insert(leaf_idx % static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT));
-        JsonArray arr;
-        for (uint32_t l : used) arr.emplace_back(static_cast<uint64_t>(l));
-        root[pubkey_hex] = JsonValue(std::move(arr));
-        try {
-            std::string tmp = path + ".tmp";
-            {
-                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-                if (!ofs) return;
-                ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
-            }
-            std::error_code ec;
-            fs::rename(tmp, path, ec);
-            if (ec) {
-                fs::remove(path, ec);
-                fs::rename(tmp, path, ec);
-            }
-        } catch (...) {}
+        quickpay::wallet::record_wallet_used_leaf(leaves_base_path(), pubkey_hex, leaf_idx);
     }
 
     void merge_used_pq_leaves(const std::string& pubkey_hex, const std::vector<uint32_t>& extra) const {
-        if (extra.empty()) return;
-        std::string path = leaves_file_path();
-        JsonObject root;
-        {
-            std::ifstream ifs(path, std::ios::binary);
-            if (ifs) {
-                try {
-                    std::ostringstream oss;
-                    oss << ifs.rdbuf();
-                    JsonValue v = JsonValue::parse(oss.str());
-                    if (v.is_object()) root = v.as_object();
-                } catch (...) {}
-            }
-        }
-        std::set<uint32_t> used = load_used_pq_leaves(pubkey_hex);
-        size_t before = used.size();
-        for (uint32_t l : extra) {
-            used.insert(l % static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT));
-        }
-        if (used.size() == before) return;
-        JsonArray arr;
-        for (uint32_t l : used) arr.emplace_back(static_cast<uint64_t>(l));
-        root[pubkey_hex] = JsonValue(std::move(arr));
-        try {
-            std::string tmp = path + ".tmp";
-            {
-                std::ofstream ofs(tmp, std::ios::binary | std::ios::trunc);
-                if (!ofs) return;
-                ofs << JsonValue(std::move(root)).dump_canonical() << "\n";
-            }
-            std::error_code ec;
-            fs::rename(tmp, path, ec);
-            if (ec) {
-                fs::remove(path, ec);
-                fs::rename(tmp, path, ec);
-            }
-        } catch (...) {}
+        quickpay::wallet::merge_wallet_used_leaves(leaves_base_path(), pubkey_hex, extra);
+    }
+
+    int64_t reserve_used_pq_leaf(const std::string& pubkey_hex,
+                                 const std::set<uint32_t>& extra_used = {},
+                                 bool reserve_last_for_sweep = true) const {
+        return quickpay::wallet::reserve_next_wallet_leaf(
+            leaves_base_path(), pubkey_hex, extra_used, reserve_last_for_sweep);
     }
 
     void set_used_pq_leaves(const std::string& pubkey_hex, const std::vector<uint32_t>& leaves) const {
@@ -2409,7 +2337,7 @@ private:
             }
 
             sync_used_pq_leaves_from_rpc(from_net_addr, e->pubkey_hex);
-            int64_t pq_leaf = next_unused_pq_leaf(e->pubkey_hex, false);
+            int64_t pq_leaf = reserve_used_pq_leaf(e->pubkey_hex, {}, false);
             if (pq_leaf < 0) {
                 throw std::runtime_error("No unused WOTS+ leaf available to sign QPL-Upgrade.");
             }
@@ -2738,7 +2666,7 @@ private:
                 int64_t pq_leaf = -1;
                 if (is_pq) {
                     sync_used_pq_leaves_from_rpc(from_net_addr, e->pubkey_hex);
-                    pq_leaf = next_unused_pq_leaf(e->pubkey_hex, false);
+                    pq_leaf = reserve_used_pq_leaf(e->pubkey_hex, {}, false);
                     if (pq_leaf < 0) {
                         throw std::runtime_error("All 128 WOTS+ leaves are already exhausted for this address.");
                     }
@@ -2783,7 +2711,6 @@ private:
                 tx.script = is_pq ? "76a91403" : "76a91400";
                 tx.pubkey = e->pubkey_hex;
                 tx.sign(hex_to_bytes(e->privkey_hex), default_signature_scheme(), pq_leaf);
-                if (is_pq && pq_leaf >= 0) record_used_pq_leaf(e->pubkey_hex, static_cast<uint32_t>(pq_leaf));
 
                 JsonObject sp;
                 sp["tx"] = JsonValue(tx.to_json_object());
@@ -2842,7 +2769,7 @@ private:
                 int64_t pq_leaf = -1;
                 if (is_pq) {
                     sync_used_pq_leaves_from_rpc(from_net_addr, e->pubkey_hex);
-                    pq_leaf = next_unused_pq_leaf(e->pubkey_hex, true);
+                    pq_leaf = reserve_used_pq_leaf(e->pubkey_hex, {}, true);
                     if (pq_leaf < 0) {
                         if (next_unused_pq_leaf(e->pubkey_hex, false) >= 0) {
                             throw std::runtime_error("Only the reserved sweep leaf (#127) remains for this address. Click 'Sweep & Rotate to New Address' to move your funds safely.");
@@ -2890,7 +2817,6 @@ private:
                     return;
                 }
 
-                if (is_pq && pq_leaf >= 0) record_used_pq_leaf(e->pubkey_hex, static_cast<uint32_t>(pq_leaf));
                 JsonObject sp;
                 sp["tx"] = JsonValue(tx.to_json_object());
                 JsonValue res = rpc_call("sendrawtransaction", sp);
@@ -3086,12 +3012,12 @@ private:
             const std::string pub_hex = e->pubkey_hex;
             const bool deduct = qr_deduct_fee_chk_->isChecked();
             const std::string m_sym = main_unit_sym().toStdString();
-            std::set<uint32_t> local_used = load_used_pq_leaves(pub_hex);
+            const std::string lbase = leaves_base_path();
             qr_image_lbl_->setPixmap(QPixmap());
             qr_image_lbl_->setText("Generating Quick Pay Barcode...");
 
             std::thread([this, seq, host, port, token, from_a, to_addr, pub_hex, priv_bytes = std::move(priv_bytes),
-                         amt, deduct, m_sym, local_used, clear_barcode_preview]() mutable {
+                         amt, deduct, m_sym, lbase, clear_barcode_preview]() mutable {
                 struct QrResult {
                     bool ok = false;
                     std::string err;
@@ -3147,23 +3073,16 @@ private:
                             JsonValue ar = bg_call("getaddresstxs", ap);
                             if (ar.is_object() && ar.as_object().count("used_pq_leaves") && ar.as_object().at("used_pq_leaves").is_array()) {
                                 for (const auto& elem : ar.as_object().at("used_pq_leaves").as_array()) {
-                                    if (elem.is_int() && elem.as_int() >= 0) {
-                                        uint32_t l = static_cast<uint32_t>(elem.as_int()) % QuantumHashSignatureScheme::LEAF_COUNT;
+                                    if (elem.is_int() && elem.as_int() >= 0 &&
+                                        static_cast<uint64_t>(elem.as_int()) < QuantumHashSignatureScheme::LEAF_COUNT) {
+                                        uint32_t l = static_cast<uint32_t>(elem.as_int());
                                         res.chain_leaves.push_back(l);
-                                        local_used.insert(l);
                                     }
                                 }
                             }
                         } catch (...) {}
-                        const uint32_t normal_limit = (QuantumHashSignatureScheme::LEAF_COUNT > 1)
-                            ? static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT - 1)
-                            : static_cast<uint32_t>(QuantumHashSignatureScheme::LEAF_COUNT);
-                        for (uint32_t i = 0; i < normal_limit; ++i) {
-                            if (local_used.count(i) == 0) {
-                                res.used_leaf = static_cast<int64_t>(i);
-                                break;
-                            }
-                        }
+                        std::set<uint32_t> chain_set(res.chain_leaves.begin(), res.chain_leaves.end());
+                        res.used_leaf = quickpay::wallet::reserve_next_wallet_leaf(lbase, pub_hex, chain_set, true);
                         if (res.used_leaf < 0) {
                             throw std::runtime_error("Only the reserved sweep leaf (#127) remains or all 128 leaves are used. Sweep & Rotate to a new quantum address first.");
                         }
@@ -3216,9 +3135,6 @@ private:
                         clear_barcode_preview();
                         qr_image_lbl_->setText(QString::fromStdString(res.err));
                         return;
-                    }
-                    if (res.used_leaf >= 0) {
-                        record_used_pq_leaf(res.pub_hex, static_cast<uint32_t>(res.used_leaf));
                     }
                     last_qr_payload_ = QString::fromStdString(res.payload);
                     qr_payload_out_->setPlainText(last_qr_payload_);
@@ -3356,13 +3272,12 @@ private:
                 int64_t rec_leaf = -1;
                 if (is_pq_pubkey_hex(rec->pubkey_hex)) {
                     sync_used_pq_leaves_from_rpc(rec_net_addr, rec->pubkey_hex);
-                    rec_leaf = next_unused_pq_leaf(rec->pubkey_hex);
+                    rec_leaf = reserve_used_pq_leaf(rec->pubkey_hex);
                     if (rec_leaf < 0) {
                         throw std::runtime_error("All 128 WOTS+ one-time leaves for this recipient key are exhausted. Create a new quantum address.");
                     }
                 }
                 tx.counter_sign_recipient(rec_priv, rec->pubkey_hex, default_signature_scheme(), rec_leaf, allow_upgraded_rec);
-                if (rec_leaf >= 0) record_used_pq_leaf(rec->pubkey_hex, static_cast<uint32_t>(rec_leaf));
                 JsonObject sp;
                 sp["tx"] = JsonValue(tx.to_json_object());
                 JsonValue res = rpc_call("sendrawtransaction", sp);
