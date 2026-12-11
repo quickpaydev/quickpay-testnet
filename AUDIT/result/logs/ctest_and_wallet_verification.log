@@ -1,0 +1,33 @@
+Test project D:/coding/QuickPay Blockchain/quickpay-chain/build
+    Start 1: QuickPayTests
+1/2 Test #1: QuickPayTests ....................   Passed   10.98 sec
+    Start 2: QuickPayNodeTests
+2/2 Test #2: QuickPayNodeTests ................   Passed    8.94 sec
+
+100% tests passed, 0 tests failed out of 2
+
+Total Test time (real) =  19.92 sec
+[SETUP] Created wallet C:\Users\Bubu\AppData\Local\Temp\qp_mp_wallet_u48tkkqh\mp_wallet.json addr=qegdL5W1BJ4jgkg2SwcGHcYS5qaWCSbmYe
+[MP-SIGN proc=0] rc=0 allocated leaf=0
+[MP-SIGN proc=1] rc=0 allocated leaf=1
+[MP-SIGN proc=2] rc=0 allocated leaf=2
+[MP-SIGN proc=3] rc=0 allocated leaf=3
+[PASS MP-1] 4 simultaneous OS processes allocated 4 distinct WOTS+ leaves [0,1,2,3]
+[PASS MP-2] Post-restart sign allocated leaf=4
+[PASS MP-3] Corrupted .leaves.json failed closed (rc=1)
+ALL MULTI-PROCESS OS WALLET TESTS PASSED
+[PASS 01/14] Valid used-leaf database
+[PASS 02/14] Empty JSON database
+[PASS 03/14] Missing database initializes safely
+[PASS 04/14] Corrupted JSON fails closed
+[PASS 05/14] Truncated JSON (0-byte & mid-token) fails closed
+[PASS 06/14] Invalid leaf index (-1, 128, string) fails closed
+[PASS 07/14] Duplicate leaf records fail closed
+[PASS 08/14] Interrupted .tmp write preserves main DB
+[PASS 09/14] Disk write failure aborts signing & preserves leaf #0
+[PASS 10/14] Failed atomic replacement aborts signing & preserves DB
+[PASS 11/14] Concurrent signing (8 threads) allocated 8 unique leaves [2..9]
+[PASS 12/14] Simulated crash during persistence preserves [0..2] & resumes at 3
+[PASS 13/14] Application restart preserves reserved leaves [0,1] -> 2
+[PASS 14/14] Recovery after corruption safely reserves leaf #4
+ALL 14 WLT-LEAF-01 REGRESSION TESTS PASSED

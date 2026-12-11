@@ -1,0 +1,22 @@
+[1/2] Building CXX object CMakeFiles/quickpay_node_tests.dir/tests/integration/test_node_network.cpp.obj
+[2/2] Linking CXX executable quickpay_node_tests.exe
+[1/14] test_multi_node_sync_mempool_and_rpc
+[2/14] test_fork_resolution_and_chain_reorg
+[3/14] test_security_and_weaknesses
+[4/14] test_risk_tiers_auth_storage_ping_and_pool
+[5/14] test_pipelined_ibd_over_64_blocks
+[6/14] test_seed_shutdown_peer_continuity
+[7/14] test_mempool_sync_on_handshake
+[8/14] test_p2p_dos_and_pool_hardening
+[9/14] test_audit_integration_hardening
+[10/14] test_mining_pool_cache_and_interruptible_solo_mine
+[11/14] test_pq_leaf_anti_reuse_and_reorg_persistence
+[12/14] test_wots_exposure_db_persistence_and_fail_closed
+[13/14] test_wots_concurrency_and_race_conditions
+[14/14] test_qpl_upgrade_penetration_and_reorg
+[15/15] test_p2p_rpc_dos_penetration
+[NET-PEN #1] RPC unauthenticated & wrong-token calls -> both -32001 Unauthorized
+[NET-PEN #2] RPC 4-socket Slowloris stall -> legitimate authenticated RPC succeeded
+[NET-PEN #3] P2P pre-handshake ADDR/TX flood -> rejected_msgs incremented & peer dropped
+[NET-PEN #4] P2P oversized ADDR (120 peers > 64 cap) -> rejected
+ALL MULTI-NODE, RPC, REORG & SECURITY TESTS PASSED

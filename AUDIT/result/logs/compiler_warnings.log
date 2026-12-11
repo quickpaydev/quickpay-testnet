@@ -1,0 +1,8 @@
+=== src/crypto/crypto.cpp ===
+=== src/wire/tlv_wire.cpp ===
+=== src/chain/transaction.cpp ===
+=== src/chain/state.cpp ===
+=== src/node/mempool.cpp ===
+=== src/node/node.cpp ===
+=== src/rpc/rpc_server.cpp ===
+=== src/app/wallet_main.cpp ===

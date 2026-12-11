@@ -1,12 +1,12 @@
 # QuickPay Chain — Security Findings (`AUDIT/SECURITY_FINDINGS.md`)
 
-## Open Finding (Discovered During Read-Only Audit — Not Modified)
+## Remediated Finding (Historical Root Cause Preserved)
 
 ### `WLT-LEAF-01` — Silent Fail-Open on Corrupted CLI Wallet `.leaves.json`
 - **Vulnerability ID:** `WLT-LEAF-01`
 - **Severity:** `HIGH`
-- **Status:** `FAIL` (Open — left untouched per audit rule)
-- **Affected File:** `src/app/wallet_main.cpp`
+- **Status:** `FIXED & VERIFIED` (commit `3dca90c`; see [WLT_LEAF_01_REMEDIATION.md](WLT_LEAF_01_REMEDIATION.md))
+- **Affected File:** `src/app/wallet_main.cpp` (and shared parity fix in `src/app/qt_main.cpp` via `include/quickpay/wallet/leaf_store.hpp`)
 - **Affected Functions:** `load_wallet_used_leaves` (`L35–55`), `record_wallet_used_leaf` (`L57–90`)
 - **Root Cause:** `load_wallet_used_leaves` wraps JSON parsing in `catch (...) {}` and returns an empty set `{}` on parse failure. `record_wallet_used_leaf` also swallows parse errors on the existing file and does not check `ofs.flush()` before `fs::rename(tmp, path)`.
 - **Attack / Failure Prerequisites:** Truncated or corrupted `<wallet>.leaves.json` (e.g., power loss or disk corruption).
@@ -14,8 +14,8 @@
 - **Expected Behavior:** Fail closed with an explicit error refusing to sign new WOTS+ transactions until the operator syncs/recovers leaf state from on-chain `used_pq_leaves_for_address`.
 - **Actual Behavior:** `next_wallet_unused_leaf` treats leaf `#0` as unused, signs with an already-exposed WOTS+ leaf, and `record_wallet_used_leaf` overwrites all other keys' leaf history in `.leaves.json`.
 - **Security Impact:** Exposure of two WOTS+ signatures on the same one-time leaf if generated offline (weakening WOTS+ security for that leaf) and loss of multi-key leaf tracking state.
-- **Recommended Remediation:** Throw `std::runtime_error` on malformed `.leaves.json`, validate `ofs.flush()` before atomic rename, and add a regression test matching `QuickPayNode`'s `exposed_pq_leaves.json` fail-closed guarantees.
-- **Regression Test:** `NOT TESTED` (pending remediation).
+- **Recommended Remediation (Applied in `3dca90c`):** Throw `std::runtime_error` on malformed `.leaves.json`, validate `ofs.flush()` and OS durable sync before atomic rename, lock across processes, and reserve before signing via `include/quickpay/wallet/leaf_store.hpp`.
+- **Regression Test:** `PASS` (`14/14` in [../tests/test_wlt_leaf_01.cpp](../tests/test_wlt_leaf_01.cpp) + `4`-process OS test in [../tests/test_multiprocess_wallet.py](../tests/test_multiprocess_wallet.py); see [WLT_LEAF_01_REMEDIATION.md](WLT_LEAF_01_REMEDIATION.md)).
 
 ---
 
