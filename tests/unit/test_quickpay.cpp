@@ -1621,6 +1621,172 @@ static void test_tx_penetration_audit() {
     }
 }
 
+static void test_full_chain_penetration() {
+    std::vector<uint8_t> sk_a(32, 0x91);
+    std::vector<uint8_t> sk_b(32, 0x92);
+    auto pk_a = derive_pq_public_key(sk_a);
+    auto pk_b = derive_pq_public_key(sk_b);
+    std::string pk_a_hex = bytes_to_hex(pk_a);
+    std::string pk_b_hex = bytes_to_hex(pk_b);
+    std::string addr_a = derive_qkh_address(pk_a, 0x78);
+    std::string addr_b = derive_qkh_address(pk_b, 0x78);
+
+    auto np = get_network_params(NetworkType::Regtest);
+    QuickPayChain chain("02");
+    uint64_t t0 = 1796800000ULL;
+    Block g = Block::mine("02", "0", 0, std::string(64, '0'), t0, addr_a,
+                          Decimal::parse("100.00000000"), "0", {});
+    assert(chain.submit_block(g).valid);
+    for (uint64_t h = 1; h <= 15; ++h) {
+        Block b = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_b, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+        assert(chain.submit_block(b).valid);
+    }
+
+    // ATK-1: Coinbase inflation (+1 base unit above 100.00000000 QP)
+    {
+        uint64_t h = chain.height();
+        Block bad = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + h * 10,
+                                addr_a, Decimal::parse("100.00000001"), chain.expected_difficulty_prefix(), {});
+        auto r = chain.submit_block(bad);
+        std::cout << "[CHAIN-ATK #1] Coinbase inflation (+1 sat) -> valid=" << (r.valid ? "true" : "false")
+                  << " reason=\"" << r.reason << "\"\n";
+        assert(!r.valid);
+    }
+
+    // ATK-2: Timestamp future-warp (> now + 300s) and MTP-11 backwards-warp
+    {
+        uint64_t h = chain.height();
+        uint64_t far_future = static_cast<uint64_t>(std::time(nullptr)) + 1000ULL;
+        Block bad_fut = Block::mine("02", "0", h, chain.tip().header.block_hash, far_future,
+                                    addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+        auto rf = chain.submit_block(bad_fut);
+        assert(!rf.valid);
+
+        Block bad_past = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + 10,
+                                     addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+        auto rp = chain.submit_block(bad_past);
+        std::cout << "[CHAIN-ATK #2] Future (+1000s) & MTP-11 past timestamp warp -> future_valid="
+                  << (rf.valid ? "true" : "false") << " past_valid=" << (rp.valid ? "true" : "false")
+                  << " reason=\"" << rp.reason << "\"\n";
+        assert(!rp.valid);
+    }
+
+    // ATK-3: Header commitment tampering (Tag 04 merkle_root / Tag 31 p2p_tx_list_hash / Tag 63 block_hash)
+    {
+        uint64_t h = chain.height();
+        Block b = Block::mine("02", "0", h, chain.tip().header.block_hash, t0 + h * 10,
+                              addr_a, Decimal::parse("100.00000000"), chain.expected_difficulty_prefix(), {});
+        Block b_mr = b;
+        b_mr.header.merkle_root[0] = (b_mr.header.merkle_root[0] == 'a') ? 'b' : 'a';
+        assert(!chain.submit_block(b_mr).valid);
+        Block b_l31 = b;
+        b_l31.header.p2p_tx_list_hash[0] = (b_l31.header.p2p_tx_list_hash[0] == 'a') ? 'b' : 'a';
+        assert(!chain.submit_block(b_l31).valid);
+        std::cout << "[CHAIN-ATK #3] Tag 04 merkle_root & Tag 31 p2p_tx_list_hash tampering -> both rejected\n";
+    }
+
+    // ATK-4: Trivial / zero / identity pubkeys & out-of-bounds WOTS+ leaf index (>= 128)
+    {
+        for (const std::string& bad_pk : {
+                std::string(66, '0'),
+                std::string("01") + std::string(64, '0'),
+                std::string("02") + std::string(64, '0'),
+                std::string("03") + std::string(64, '0')}) {
+            std::vector<uint8_t> msg = {1, 2, 3};
+            assert(!quantum_signature_scheme().verify(bad_pk, msg, std::string(4744, '0')));
+        }
+        bool oob_threw = false;
+        try {
+            P2PTxQKH tx_oob;
+            tx_oob.from = addr_a;
+            tx_oob.to = addr_b;
+            tx_oob.amount = Decimal::parse("1.00000000");
+            tx_oob.fee = Decimal::parse("0.01000000");
+            tx_oob.nonce = 0;
+            tx_oob.script = "76a91403";
+            tx_oob.pubkey = pk_a_hex;
+            tx_oob.sign(sk_a, default_signature_scheme(), 128);
+        } catch (const std::out_of_range&) {
+            oob_threw = true;
+        }
+        assert(oob_threw);
+        std::cout << "[CHAIN-ATK #4] Zero/identity pubkeys rejected & WOTS+ leaf_idx=128 threw out_of_range\n";
+    }
+
+    // ATK-5: Cross-network Mainnet Q-address spoofing on Regtest/Testnet
+    {
+        std::string mainnet_addr = derive_qkh_address(pk_b, 0x3a);
+        assert(mainnet_addr[0] == 'Q');
+        assert(!is_valid_qkh_address_for_network(mainnet_addr, "01"));
+        assert(!is_valid_qkh_address_for_network(mainnet_addr, "02"));
+        Mempool mp_net(50);
+        P2PTxQKH tx_cross;
+        tx_cross.from = addr_a;
+        tx_cross.to = mainnet_addr;
+        tx_cross.amount = Decimal::parse("1.00000000");
+        tx_cross.fee = Decimal::parse("0.01000000");
+        tx_cross.nonce = 0;
+        tx_cross.script = "76a91403";
+        tx_cross.pubkey = pk_a_hex;
+        tx_cross.sign(sk_a, default_signature_scheme(), 0);
+        auto rn = mp_net.add_tx(tx_cross, chain);
+        std::cout << "[CHAIN-ATK #5] Mainnet Q-address on Testnet/Regtest -> accepted="
+                  << (rn.accepted ? "true" : "false") << " reason=\"" << rn.reason << "\"\n";
+        assert(!rn.accepted);
+    }
+
+    // ATK-6: JSON depth bomb (>32) & unpaired UTF-16 surrogate DoS
+    {
+        std::string bomb(64, '[');
+        bomb += "1";
+        bomb += std::string(64, ']');
+        bool depth_rejected = false;
+        try {
+            JsonValue::parse(bomb);
+        } catch (...) {
+            depth_rejected = true;
+        }
+        assert(depth_rejected);
+
+        bool surr_rejected = false;
+        try {
+            JsonValue::parse("\"\\uD800\"");
+        } catch (...) {
+            surr_rejected = true;
+        }
+        assert(surr_rejected);
+        std::cout << "[CHAIN-ATK #6] JSON depth-64 bomb & unpaired UTF-16 surrogate -> both rejected\n";
+    }
+
+    // ATK-7: Reorg deeper than MAX_REORG_DEPTH (100) rejected
+    {
+        QuickPayChain reorg_chain("02");
+        Block rg = Block::mine("02", "0", 0, std::string(64, '0'), t0, addr_a,
+                               Decimal::parse("100.00000000"), "0", {});
+        assert(reorg_chain.submit_block(rg).valid);
+        std::string fork_base = rg.header.block_hash;
+        for (uint64_t h = 1; h <= 102; ++h) {
+            Block b = Block::mine("02", "0", h, reorg_chain.tip().header.block_hash, t0 + h * 10,
+                                  addr_a, Decimal::parse("100.00000000"), "0", {});
+            assert(reorg_chain.submit_block(b).valid);
+        }
+        std::string side_prev = fork_base;
+        for (uint64_t h = 1; h <= 102; ++h) {
+            Block b = Block::mine("02", "0", h, side_prev, t0 + h * 10 + 1,
+                                  addr_b, Decimal::parse("100.00000000"), "0", {});
+            assert(reorg_chain.submit_block(b).valid);
+            side_prev = b.header.block_hash;
+        }
+        Block deep_tip = Block::mine("02", "0", 103, side_prev, t0 + 1030 + 1,
+                                     addr_b, Decimal::parse("100.00000000"), "0", {});
+        auto rr = reorg_chain.submit_block(deep_tip);
+        std::cout << "[CHAIN-ATK #7] Deep reorg (>MAX_REORG_DEPTH=100) -> valid="
+                  << (rr.valid ? "true" : "false") << " reason=\"" << rr.reason << "\"\n";
+        assert(!rr.valid);
+    }
+}
+
 int main() {
     test_sha3_256_and_hash256();
     test_decimal_quantization_round_half_up();
@@ -1639,6 +1805,7 @@ int main() {
     test_qpl_upgrade_protocol();
     test_double_spend_attacks();
     test_tx_penetration_audit();
+    test_full_chain_penetration();
     std::cout << "ALL QUICKPAY UNIT & ASSERT TAMPER TESTS PASSED\n";
     return 0;
 }
