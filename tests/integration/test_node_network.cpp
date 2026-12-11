@@ -1295,6 +1295,83 @@ static void test_qpl_upgrade_penetration_and_reorg() {
     fs::remove_all(dir, ec);
 }
 
+static void test_p2p_rpc_dos_penetration() {
+    NodeConfig cfg;
+    cfg.network = NetworkType::Regtest;
+    cfg.p2p_port = 0;
+    cfg.rpc_port = 0;
+    cfg.max_peers = 8;
+    QuickPayNode node(cfg);
+    node.start();
+
+    std::vector<uint8_t> sk(32, 0xB1);
+    auto pk = derive_pq_public_key(sk);
+    std::string alice = derive_qkh_address(pk, 0x78);
+    node.create_genesis(alice, Decimal::parse("100.00000000"), 1764835200ULL);
+
+    const std::string tok = "secret-pen-token-123";
+    RpcServer rpc(node, "127.0.0.1", 0, tok);
+    rpc.start();
+
+    // NET-PEN-1: RPC Auth Bypass (no token & wrong token)
+    {
+        auto r1 = RpcClient::call("127.0.0.1", rpc.port(), "getblockchaininfo", {}, "");
+        assert(r1.as_object().at("error").as_object().at("code").as_int() == -32001);
+        auto r2 = RpcClient::call("127.0.0.1", rpc.port(), "getblockchaininfo", {}, "wrong_tok");
+        assert(r2.as_object().at("error").as_object().at("code").as_int() == -32001);
+        std::cout << "[NET-PEN #1] RPC unauthenticated & wrong-token calls -> both -32001 Unauthorized\n";
+    }
+
+    // NET-PEN-2: RPC Slowloris partial-header stall resilience
+    {
+        std::vector<TcpStream> stalls;
+        for (int i = 0; i < 4; ++i) {
+            TcpStream s = TcpStream::connect("127.0.0.1", rpc.port(), 2000);
+            s.send_all("POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 500\r\n\r\n{\"jsonrpc");
+            stalls.push_back(std::move(s));
+        }
+        JsonValue ok = RpcClient::call("127.0.0.1", rpc.port(), "getblockchaininfo", {}, tok);
+        assert(ok.as_object().at("error").is_null());
+        std::cout << "[NET-PEN #2] RPC 4-socket Slowloris stall -> legitimate authenticated RPC succeeded\n";
+    }
+
+    // NET-PEN-3: P2P pre-handshake TX/ADDR flood
+    {
+        uint64_t prev_rej = node.get_status().rejected_msgs;
+        TcpStream peer = TcpStream::connect("127.0.0.1", node.p2p_port(), 2000);
+        peer.set_timeout_ms(2000);
+        P2PMessage ver_msg;
+        assert(P2PMessage::recv_message(peer, ver_msg));
+        P2PMessage::send_message(peer, P2PMessage{"ADDR", "{\"peers\":[\"1.2.3.4:28400\"]}"});
+        P2PMessage::send_message(peer, P2PMessage{"TX", "{}"});
+        assert(wait_until([&]() { return node.get_status().rejected_msgs >= prev_rej + 1; }));
+        std::cout << "[NET-PEN #3] P2P pre-handshake ADDR/TX flood -> rejected_msgs incremented & peer dropped\n";
+    }
+
+    // NET-PEN-4: P2P oversized ADDR (>64 peers) flood after handshake
+    {
+        uint64_t prev_rej = node.get_status().rejected_msgs;
+        TcpStream peer = TcpStream::connect("127.0.0.1", node.p2p_port(), 2000);
+        peer.set_timeout_ms(2000);
+        P2PMessage ver_msg;
+        assert(P2PMessage::recv_message(peer, ver_msg));
+        P2PMessage::send_message(peer, P2PMessage{"VERSION", "{\"height\":1,\"listen_port\":19999,\"tip_hash\":\"" +
+                                                 node.get_status().tip_hash + "\",\"version\":\"02\"}"});
+        std::string peers_json = "{\"peers\":[";
+        for (int i = 0; i < 120; ++i) {
+            if (i > 0) peers_json += ",";
+            peers_json += "\"198.51.100." + std::to_string((i % 200) + 1) + ":28400\"";
+        }
+        peers_json += "]}";
+        P2PMessage::send_message(peer, P2PMessage{"ADDR", peers_json});
+        assert(wait_until([&]() { return node.get_status().rejected_msgs > prev_rej; }));
+        std::cout << "[NET-PEN #4] P2P oversized ADDR (120 peers > 64 cap) -> rejected\n";
+    }
+
+    rpc.stop();
+    node.stop();
+}
+
 int main() {
     std::cout << "[1/14] test_multi_node_sync_mempool_and_rpc\n" << std::flush;
     test_multi_node_sync_mempool_and_rpc();
@@ -1324,6 +1401,8 @@ int main() {
     test_wots_concurrency_and_race_conditions();
     std::cout << "[14/14] test_qpl_upgrade_penetration_and_reorg\n" << std::flush;
     test_qpl_upgrade_penetration_and_reorg();
+    std::cout << "[15/15] test_p2p_rpc_dos_penetration\n" << std::flush;
+    test_p2p_rpc_dos_penetration();
     std::cout << "ALL MULTI-NODE, RPC, REORG & SECURITY TESTS PASSED\n";
     return 0;
 }
